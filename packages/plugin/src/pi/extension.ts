@@ -123,6 +123,7 @@ import {
 } from "./spawn-view.js";
 
 const CHILD_FLAG = "spine-child";
+const SPAWN_STATUS = "spine.spawn.status.v1";
 const CHILD_COMPACTION_FLAG = "spine-child-compaction";
 const PARENT_PID_FLAG = "spine-parent-pid";
 /** Empirical upper bound for Pi's SIGTERM cleanup before the orphan is forced out. */
@@ -611,6 +612,14 @@ function registerLifecycleHandlers(
       }
     }
     await restoreBranch(ctx, "session_start");
+  });
+  pi.on("session_before_tree", ({ preparation }, ctx) => {
+    // Pi can attach a summary or label to the target before session_tree runs.
+    const target = ctx.sessionManager.getEntry(preparation.targetId);
+    if (target?.type === "custom" && target.customType === SPAWN_STATUS &&
+        (target.data as { unpersisted?: boolean } | undefined)?.unpersisted) {
+      return { cancel: true };
+    }
   });
   pi.on("session_tree", (_event, ctx) => restoreBranch(ctx, "session_tree"));
   pi.on("session_shutdown", (_event, ctx) => {
@@ -1738,14 +1747,18 @@ function launchChildren(
     if (slot.current !== session || slot.fault !== null) return;
     const manager = ctx.sessionManager;
     const previous = manager.getLeafId?.();
+    const data = { producer, status, diagnostic };
     try {
-      pi.appendEntry("spine.spawn.status.v1", { producer, status, diagnostic });
+      pi.appendEntry(SPAWN_STATUS, data);
     } catch (cause) {
       // Pi 1.1 advances its leaf before the synchronous write. Even on abort
       // Pi commits other extensions' turn drafts, so rewind their parent too.
       // Do not append a fault or arrivals here: recovery reads the child logs.
       slot.fault = new Error(`Spine Spawn status not persisted: ${status}`, { cause });
       console.error("Spine Spawn status not persisted", status, cause);
+      // Rewinding leaves our payload in Pi's tree by reference, even across
+      // /reload. Mark it so /tree can't select that missing parent later.
+      Object.assign(data, { unpersisted: true });
       if (previous != null && "branch" in manager && typeof manager.branch === "function") {
         try { manager.branch(previous); }
         catch (error) { console.error("Spine Spawn could not restore the Pi leaf", error); }

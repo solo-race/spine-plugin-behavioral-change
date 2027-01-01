@@ -303,7 +303,9 @@ Per-child start and terminal progress emits non-model-visible
 append fails, Spine aborts the turn, stops and waits for the children, and
 leaves their results for restart rather than appending arrivals or a fault.
 Pi 1.1 advances the leaf before writing; Spine restores the prior leaf so
-other turn entries do not refer to the missing record. Existing child
+other turn entries do not refer to the missing record. Pi retains the failed
+entry in memory, so Spine also vetoes `/tree` navigation to that entry
+before Pi can attach a summary or label. Existing child
 session records remain the result source. A fold matching failure emits the
 durable `spine.fold_degraded.v1` custom entry and the ordinary warning
 surface instead of depending only on stderr. Pi's RPC exposes custom entry

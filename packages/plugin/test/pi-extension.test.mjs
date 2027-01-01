@@ -945,6 +945,52 @@ function contents(messages) {
 
 const SPAWN_TASKS = [{ summary: "alpha", prompt: "do alpha work" }, { summary: "beta", prompt: "do beta work" }];
 
+test("tree navigation cannot reactivate an unpersisted Spawn status, even after reload", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "pi-spine-status-tree-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const manager = SessionManager.create(dir, dir);
+  const ctx = extensionContext();
+  ctx.context.sessionManager = manager;
+  const pi = mockPi();
+  pi.api.appendEntry = (type, data) => manager.appendCustomEntry(type, data);
+  const emit = pi.emit.bind(pi);
+  pi.emit = async (name, event, context) => {
+    const result = await emit(name, event, context);
+    if (name === "message_end") manager.appendMessage(result?.message ?? event.message);
+    return result;
+  };
+  const persist = manager._persist.bind(manager);
+  t.mock.method(manager, "_persist", entry => {
+    if (entry.customType === "spine.spawn.status.v1" && entry.data.producer.join(".") === "1.2") {
+      throw new Error("second status write failed");
+    }
+    persist(entry);
+  });
+  createPiExtension()(pi.api);
+  await pi.emit("session_start", { type: "session_start", reason: "new" }, ctx.context);
+  await pi.emit("message_end", { type: "message_end", message: user("request") }, ctx.context);
+  await sample(pi, ctx, [{ id: "spawn", name: "spine_spawn", input: { tasks: SPAWN_TASKS } }]);
+  assert.equal(ctx.aborts, 1);
+  const [valid, failed] = manager.getEntries().filter(e => e.customType === "spine.spawn.status.v1");
+  assert.equal(manager.getLeafId(), valid.id);
+  assert.equal(manager.getEntry(failed.id), failed);
+  const receipt = manager.appendCustomEntry("another-extension", {});
+  const durable = SessionManager.open(manager.getSessionFile());
+  assert.equal(durable.getEntry(receipt).parentId, valid.id);
+  assert.equal(durable.getEntry(failed.id), undefined);
+  const before = (host, targetId) => host.emit("session_before_tree", {
+    type: "session_before_tree", preparation: { targetId, userWantsSummary: true, label: "here" },
+  }, ctx.context);
+  assert.deepEqual(await before(pi, failed.id), { cancel: true });
+  assert.equal(await before(pi, valid.id), undefined);
+  await pi.emit("session_shutdown", { type: "session_shutdown", reason: "reload" }, ctx.context);
+  const reloaded = mockPi();
+  createPiExtension()(reloaded.api);
+  await reloaded.emit("session_start", { type: "session_start", reason: "reload" }, ctx.context);
+  assert.deepEqual(await before(reloaded, failed.id), { cancel: true });
+  await reloaded.emit("session_shutdown", { type: "session_shutdown" }, ctx.context);
+});
+
 test("Spawn acknowledges at once; children start after commit and return an ordered boundary", async () => {
   const dir = await mkdtemp(join(tmpdir(), "pi-spine-spawn-live-"));
   const pi = mockPi();
