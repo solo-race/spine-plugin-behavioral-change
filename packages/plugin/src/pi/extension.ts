@@ -326,7 +326,7 @@ function activatePiExtension(
 
   pi.registerFlag(BUDGET_FLAG, { description: "Inherited Spine Spawn tree reservation", type: "string" });
   pi.registerFlag(CHILD_FLAG, {
-    description: "Run as a Spine Spawn child",
+    description: "Run as a private Spine Spawn child process (requires a reserved slot)",
     type: "boolean",
     default: false,
   });
@@ -354,23 +354,13 @@ function activatePiExtension(
   registerSpineTools(pi, slot, configToml);
   const modes = new Map<string, PiSpineMode>();
   pi.on("session_start", async (_event, ctx) => {
-    const inheritedBudget = pi.getFlag(BUDGET_FLAG);
-    const spawnedChild = pi.getFlag(CHILD_FLAG) === true &&
-      (typeof inheritedBudget === "string" || typeof pi.getFlag(PARENT_PID_FLAG) === "string" ||
-        process.argv.some(arg => arg === "--spine-child" || arg === "--spine-child=true"));
-    if (spawnedChild && slot.budget === undefined) {
+    if (pi.getFlag(CHILD_FLAG) === true && slot.budget === undefined) {
+      const inheritedBudget = pi.getFlag(BUDGET_FLAG);
       try {
         if (typeof inheritedBudget !== "string" || inheritedBudget.length === 0) throw new Error("Spine Spawn child is missing its reserved slot");
         slot.budget = await PiSpawnBudget.inheritWithRetry(inheritedBudget);
       } catch (cause) {
-        // Pi catches session_start handler errors, so a thrown error alone lets
-        // an unaccounted CLI child run its provider and tools. Terminate this
-        // private spawned process synchronously, before any request.
-        try {
-          writeSync(2, `Spine Spawn admission failed: ${cause instanceof Error ? cause.message : String(cause)}\n`);
-        } finally {
-          process.exit(1);
-        }
+        rejectChildAdmission(cause instanceof Error ? cause.message : String(cause));
       }
     }
     const sessionId = ctx.sessionManager.getSessionId();
@@ -383,7 +373,7 @@ function activatePiExtension(
       registerSpineTools(pi, slot, configToml, "hidden");
       releaseSession(slot);
     } else {
-      slot.budget ??= PiSpawnBudget.root(pi.getFlag(CHILD_FLAG) === true ? { ...options.spawnLimits, maxDepth: 0 } : options.spawnLimits);
+      slot.budget ??= PiSpawnBudget.root(options.spawnLimits);
       const compactionMode = getCompactionMode();
       if (compactionMode === "spine") {
         const claim: { owner?: string } = {};
@@ -590,7 +580,6 @@ function registerLifecycleHandlers(
   publishCommitted?: (record: PostCommitRecord) => Promise<void>,
   childInvocation?: PiChildInvocationFactory,
 ): void {
-  let childMode = false;
   let stopParentWatch: (() => void) | null = null;
 
   async function restoreBranch(ctx: ExtensionContext, hook: "session_start" | "session_tree"): Promise<void> {
@@ -608,17 +597,16 @@ function registerLifecycleHandlers(
   }
 
   pi.on("session_start", async (_event, ctx) => {
-    if (slot.mode !== "sdk") return;
-    childMode = pi.getFlag(CHILD_FLAG) === true;
-    if (childMode) {
-      // Only a parent that declared its PID can be outlived; a child started by
-      // hand (or in-process in tests) has nothing to bind to.
+    if (pi.getFlag(CHILD_FLAG) === true) {
       const parentPid = pi.getFlag(PARENT_PID_FLAG);
       if (typeof parentPid === "string" && parentPid.length > 0) {
         stopParentWatch ??= watchParent({
           expectedParent: Number(parentPid),
           ppid: () => process.ppid,
-          onOrphaned: endOrphanedChild,
+          onOrphaned(phase) {
+            if (phase === "startup") rejectChildAdmission("parent already exited or changed");
+            endOrphanedChild();
+          },
         });
       }
     }
@@ -1988,12 +1976,17 @@ function notifyPiCompactionFailure(ctx: ExtensionContext, cause: unknown): void 
   ctx.ui.notify(message, "error");
 }
 
-/**
- * The parent that would read this child's terminal memory is gone. Take Pi's own
- * SIGTERM path (stop tracked tool processes, emit session_shutdown, which aborts
- * a running turn, then exit); it also covers a child that has not started its
- * turn yet. The session file stays for recovery.
- */
+// Pi catches session_start errors and handles SIGTERM asynchronously. Neither
+// stops a rejected private child from starting its first request.
+function rejectChildAdmission(diagnostic: string): never {
+  try {
+    writeSync(2, `Spine Spawn admission failed: ${diagnostic}\n`);
+  } finally {
+    process.exit(1);
+  }
+}
+
+// Once running, let Pi stop tracked tools and abort the turn via session_shutdown.
 function endOrphanedChild(): void {
   process.kill(process.pid, "SIGTERM");
   setTimeout(() => process.exit(1), ORPHAN_EXIT_GRACE_MS).unref();

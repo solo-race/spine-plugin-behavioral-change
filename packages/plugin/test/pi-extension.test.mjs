@@ -14,6 +14,7 @@ import extension, {
 import { createNodeSpineRuntime } from "@spinejit/spine-sdk/node";
 import { resolvePiInvocation } from "../dist/pi/invocation.js";
 import { PI_SPINE_CONFIG } from "../dist/pi/config.js";
+import { PiSpawnBudget } from "../dist/pi/spawn-budget.js";
 import { SPINE_TREE_VIEW_REQUEST } from "../dist/pi/tree-view-contract.js";
 
 function requestContext(pi, ctx) {
@@ -21,23 +22,19 @@ function requestContext(pi, ctx) {
   return pi.emit("context", { type: "context", messages: structuredClone(messages) }, ctx);
 }
 
-function mockPi() {
+function mockPi(childBudgetFlag) {
   const handlers = new Map();
   const tools = new Map();
   const commands = new Map();
   const entries = [];
   const sent = [];
   const eventListeners = new Map();
-  let childFlag = false;
   return {
     handlers,
     tools,
     commands,
     entries,
     sent,
-    setChildFlag(value) {
-      childFlag = value;
-    },
     api: {
       events: {
         on(name, listener) {
@@ -52,7 +49,8 @@ function mockPi() {
       },
       registerFlag() {},
       getFlag(name) {
-        return name === "spine-child" && childFlag;
+        if (name === "spine-budget") return childBudgetFlag?.slice("--spine-budget=".length);
+        return name === "spine-child" && childBudgetFlag !== undefined;
       },
       registerTool(tool) {
         tools.set(tool.name, tool);
@@ -506,9 +504,11 @@ test("before_agent_start extends a prompt an earlier extension already replaced"
   }
 });
 
-test("child mode installs Spine lifecycle so descendant open/close/next can run", async () => {
-  const pi = mockPi();
-  pi.setChildFlag(true);
+test("child mode installs Spine lifecycle so descendant open/close/next can run", async t => {
+  const budget = PiSpawnBudget.root();
+  const slots = budget.reserve(2);
+  t.after(async () => { await budget.release(slots); await budget.closeRoot(); });
+  const pi = mockPi(budget.childFlag(slots[0]));
   createPiExtension()(pi.api);
   const ctx = extensionContext();
   await pi.emit("session_start", { type: "session_start", reason: "new" }, ctx.context);
@@ -1378,8 +1378,7 @@ test("a spawned child inherits its parent's unarrived births as context, not as 
   await until(() => runs.length === 2);
   const childPath = runs[0].args[runs[0].args.indexOf("--session") + 1];
   const entries = (await readFile(childPath, "utf8")).trim().split("\n").map((line) => JSON.parse(line));
-  const child = mockPi();
-  child.setChildFlag(true);
+  const child = mockPi(runs[0].args.find(arg => arg.startsWith("--spine-budget=")));
   child.api.exec = async () => {
     throw new Error("a child must not run its parent's children");
   };

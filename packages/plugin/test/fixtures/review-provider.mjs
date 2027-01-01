@@ -4,7 +4,7 @@ const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 export default function(pi) {
   let requests = 0;
   const scenario = process.env.SPINE_REVIEW_SCENARIO ?? "normal";
-  const child = process.argv.includes("--spine-child=true");
+  const child = scenario === "admission" || process.argv.includes("--spine-child=true");
   const budgetFlag = process.argv.find(arg => arg.startsWith("--spine-budget="));
   const budget = budgetFlag ? JSON.parse(budgetFlag.slice("--spine-budget=".length)) : null;
   pi.registerProvider("spine-review-fixture", {

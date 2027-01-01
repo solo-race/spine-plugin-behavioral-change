@@ -2267,14 +2267,19 @@ test('inline SDK factory with compaction: "host" falls back to canonical extensi
   }
 });
 
-test('canonical child inherits host compaction via --spine-child-compaction=host and propagates it to grandchildren', async () => {
-  // 1. Canonical extension without explicit options.compaction activates host mode when child flag is set.
-  const h = createHarness("inherited-host-child");
-  h.api.getFlag = (name) => {
+test('canonical child inherits host compaction via --spine-child-compaction=host and propagates it to grandchildren', async t => {
+  const parent = PiSpawnBudget.root();
+  const slots = parent.reserve(3);
+  t.after(async () => { await parent.release(slots); await parent.closeRoot(); });
+  const childFlags = (slot, compaction) => name => {
     if (name === "spine-child") return true;
-    if (name === "spine-child-compaction") return "host";
+    if (name === "spine-child-compaction") return compaction;
+    if (name === "spine-budget") return parent.childFlag(slot).slice("--spine-budget=".length);
     return false;
   };
+  // 1. Canonical extension without explicit options.compaction activates host mode when child flag is set.
+  const h = createHarness("inherited-host-child");
+  h.api.getFlag = childFlags(slots[0], "host");
   const claims = [];
   h.api.events.on("pi:compaction-owner:v1", (q) => {
     q.owner ??= "other-compaction-plugin";
@@ -2319,11 +2324,7 @@ test('canonical child inherits host compaction via --spine-child-compaction=host
 
   // 3. Explicit options.compaction="spine" is not overridden by --spine-child-compaction=host.
   const hExplicit = createHarness("explicit-spine-wins");
-  hExplicit.api.getFlag = (name) => {
-    if (name === "spine-child") return true;
-    if (name === "spine-child-compaction") return "host";
-    return false;
-  };
+  hExplicit.api.getFlag = childFlags(slots[1], "host");
   createPiExtension({ compaction: "spine" })(hExplicit.api);
   await hExplicit.emit("session_start", { type: "session_start", reason: "new" });
   const explicitOwner = {};
@@ -2349,11 +2350,7 @@ test('canonical child inherits host compaction via --spine-child-compaction=host
 
   // 5. --spine-child-compaction only accepts "host"; dead "spine" value is rejected.
   const hDeadFlag = createHarness("reject-dead-child-compaction-spine");
-  hDeadFlag.api.getFlag = (name) => {
-    if (name === "spine-child") return true;
-    if (name === "spine-child-compaction") return "spine";
-    return false;
-  };
+  hDeadFlag.api.getFlag = childFlags(slots[2], "spine");
   createPiExtension()(hDeadFlag.api);
   await assert.rejects(
     () => hDeadFlag.emit("session_start", { type: "session_start", reason: "new" }),

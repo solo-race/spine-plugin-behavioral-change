@@ -48,8 +48,8 @@ async function fixture(t){
     }
     await rm(dir,{recursive:true,force:true});
   });
-  const launch=(scenario,{extensions=[spine],args=[],rpc=true,failStatus}={})=>{
-    const proc=spawn(process.execPath,[...(failStatus?["--import",statusFault]:[]),cli,"--mode",rpc?"rpc":"json", ...(!rpc?["-p"]:[]),
+  const launch=(scenario,{extensions=[spine],args=[],rpc=true,failStatus,wrapper=[]}={})=>{
+    const proc=spawn(process.execPath,[...wrapper,...(failStatus?["--import",statusFault]:[]),cli,"--mode",rpc?"rpc":"json", ...(!rpc?["-p"]:[]),
       "--no-extensions",...extensions.flatMap(x=>["--extension",x]),"--extension",provider,
       "--provider","spine-review-fixture","--model","fixture","--session",session,...args],
       {cwd:dir,env:{PATH:process.env.PATH,HOME:dir,PI_CODING_AGENT_DIR:agent,
@@ -74,7 +74,45 @@ const request=(r,id)=>r.id===id&&r.point==="request";
 const arrivalEntries=rows=>rows.filter(e=>e.customType==="spine.arrival");
 const childRequests=rows=>rows.filter(r=>r.id!=="parent"&&r.point==="request");
 
-for(const kind of ["revoked","duplicate","missing-ledger","missing-credential","valid"]) test(`R2: child CLI admission ${kind}`, {timeout:25000},async t=>{
+for(const flag of ["--spine-child","--spine-child=true","--spine-child=1","--spine-child=TRUE"]) test(`F2: child CLI admission without credentials ${flag}`,{timeout:25000},async t=>{
+  const f=await fixture(t);
+  const child=f.launch("admission",{rpc:false,args:[flag,"probe ordinary tool"]});
+  assert.equal((await child.proc.closed).code,1,child.stderr());
+  assert.match(child.stderr(),/Spine Spawn admission failed: .*missing its reserved slot/);
+  assert.deepEqual(await f.records(),[]);
+  await assert.rejects(access(f.marker),{code:"ENOENT"});
+});
+
+test("F4: child CLI admission stops an orphan before its first request",{timeout:25000,skip:process.platform==="win32"},async t=>{
+  const f=await fixture(t);
+  // A real parent reserves a slot, spawns Pi and exits. The preload waits for
+  // adoption so this covers startup, not the running-child SIGTERM path.
+  const parent=`
+    import {spawn} from "node:child_process";
+    import {writeFileSync} from "node:fs";
+    import {PiSpawnBudget} from ${JSON.stringify(budgetModule)};
+    const budget=PiSpawnBudget.root();
+    const [slot]=budget.reserve(2);
+    const flag=budget.childFlag(slot);
+    const wait="while (process.ppid === "+process.pid+") await new Promise(r=>setTimeout(r,5));";
+    const child=spawn(process.execPath,["--import","data:text/javascript,"+encodeURIComponent(wait),
+      ...process.argv.slice(1),"--spine-child=true","--spine-parent-pid="+process.pid,flag,"probe ordinary tool"],{stdio:"inherit"});
+    writeFileSync(process.env.SPINE_REVIEW_GATE,JSON.stringify({pid:child.pid,flag}));
+    child.unref();`;
+  const run=f.launch("admission",{rpc:false,wrapper:["--input-type=module","-e",parent]});
+  // The orphan inherits the pipes; close waits for its output too.
+  assert.equal((await run.proc.closed).code,0,run.stderr());
+  const {pid,flag}=JSON.parse(await readFile(f.gate,"utf8"));
+  const {directory,slot}=JSON.parse(flag.slice("--spine-budget=".length));
+  t.after(()=>rm(directory,{recursive:true,force:true}));
+  const ledger=JSON.parse(await readFile(join(directory,"ledger.json"),"utf8"));
+  assert.equal(ledger.pids[slot],pid);
+  assert.match(run.stderr(),/Spine Spawn admission failed: parent already exited or changed/);
+  assert.deepEqual(await f.records(),[]);
+  await assert.rejects(access(f.marker),{code:"ENOENT"});
+});
+
+for(const kind of ["revoked","duplicate","missing-ledger","valid"]) test(`R2: child CLI admission ${kind}`, {timeout:25000},async t=>{
   const f=await fixture(t);
   const budget=PiSpawnBudget.root();
   const [slot]=budget.reserve(2);
@@ -84,7 +122,7 @@ for(const kind of ["revoked","duplicate","missing-ledger","missing-credential","
   if(kind==="revoked")await budget.release([slot]);
   if(kind==="duplicate")PiSpawnBudget.inherit(JSON.stringify(identity));
   if(kind==="missing-ledger")await rm(join(identity.directory,"ledger.json"));
-  const child=f.launch("admission",{rpc:false,args:["--spine-child=true",...(kind==="missing-credential"?[]:[`--spine-parent-pid=${process.pid}`,flag]),"probe ordinary tool"]});
+  const child=f.launch("admission",{rpc:false,args:["--spine-child=true",`--spine-parent-pid=${process.pid}`,flag,"probe ordinary tool"]});
   const result=await child.proc.closed;
   const calls=await f.records();
   if(kind==="valid"){
