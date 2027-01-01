@@ -682,8 +682,8 @@ test("before_agent_start extends a prompt an earlier extension already replaced"
   }
 });
 
-test("child mode installs Spine lifecycle so descendant open/close/next can run", async t => {
-  const budget = PiSpawnBudget.root();
+for (const maxDepth of [1, 2]) test(`child retains serial tools and only advertises usable Spawn (maxDepth=${maxDepth})`, async t => {
+  const budget = PiSpawnBudget.root({ maxDepth });
   const slots = budget.reserve(2);
   t.after(async () => { await budget.release(slots); await budget.closeRoot(); });
   const pi = mockPi(budget.childFlag(slots[0]));
@@ -700,6 +700,15 @@ test("child mode installs Spine lifecycle so descendant open/close/next can run"
   assert.match(event.systemPromptOptions.appendSystemPrompt, /spine_open/);
   assert.match(event.systemPromptOptions.appendSystemPrompt, /spine_close/);
   assert.match(event.systemPromptOptions.appendSystemPrompt, /spine_next/);
+  assert.equal(pi.tools.get("spine_open").exposure, "model-only");
+  assert.equal(pi.tools.get("spine_spawn").exposure, maxDepth === 1 ? "hidden" : "model-only");
+  assert.equal(event.systemPromptOptions.appendSystemPrompt.includes("spine_spawn"), maxDepth > 1);
+  await requestContext(pi, ctx.context);
+  if (maxDepth === 1) {
+    const refused = await pi.emit("tool_call", {toolCallId: "blocked", toolName: "spine_spawn", input: { tasks: SPAWN_TASKS }}, ctx.context);
+    assert.match(refused.reason, /depth/);
+  }
+  await pi.emit("session_shutdown", {type: "session_shutdown", reason: "quit"}, ctx.context);
 });
 
 test("session transitions never install a stale asynchronous runtime", async () => {
@@ -1214,7 +1223,8 @@ test("Spawn acknowledges at once; children start after commit and return an orde
   assert.equal(alpha.command, invocation.command);
   assert.ok(alpha.args.includes("--spine-child=true"));
   assert.ok(alpha.args.includes(`--spine-parent-pid=${process.pid}`));
-  assert.equal(alpha.args[alpha.args.indexOf("--tools") + 1], pi.api.getActiveTools().join(","), "the child runs with its parent's active tools");
+  assert.equal(alpha.args[alpha.args.indexOf("--tools") + 1], pi.api.getActiveTools().filter(name => name !== "spine_spawn").join(","));
+  assert.doesNotMatch(alpha.args.at(-1), /Use spine_spawn/);
   assert.match(alpha.args.at(-1), /^- beta$/m);
   const sessionPath = alpha.args[alpha.args.indexOf("--session") + 1];
   const origin = branch.find((entry) => entry.message === spawnCall || entry.message?.content?.[0]?.id === spawn.id).id;

@@ -291,3 +291,25 @@ test("Pi control admission: a later veto returns the whole batch reservation bef
     assert.equal(f.aborts, 0);
   }
 });
+
+test("Pi control admission: the complete assignment fits argv, but embedded NUL cannot travel", async t => {
+  const { PiSpawnBudget } = await import(new URL("spawn-budget.js", dist));
+  const { decodeSpineSpawnTasks, spineChildAssignmentText } = await import("@spinejit/spine-sdk/host");
+  const { execFileSync } = await import("node:child_process");
+  const tasks = decodeSpineSpawnTasks({tasks: ["a","b","c"].map(c => ({summary: c.repeat(4096), prompt: c.repeat(7168)}))});
+  const assignment = spineChildAssignmentText(tasks[0], tasks);
+  assert.equal(execFileSync(process.execPath, ["-e", "process.stdout.write(process.argv[1])", assignment], {encoding: "utf8"}), assignment);
+  const reserve = t.mock.method(PiSpawnBudget.prototype, "reserve");
+  const f = fixture(t);
+  await f.emit("session_start");
+  await f.emit("context");
+  for (const key of ["summary", "prompt"]) {
+    const input = structuredClone(INPUTS.spine_spawn);
+    input.tasks[1][key] += "\0";
+    const result = await f.call("spine_spawn", input);
+    assert.equal(result.isError, true);
+    assert.match(result.admission.reason, /NUL/);
+  }
+  assert.equal(reserve.mock.callCount(), 0);
+  assert.equal(f.aborts, 0);
+});

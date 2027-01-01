@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { readFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
+import { getCurrentSystemPrompt, getCurrentTools } from "@earendil-works/pi-ai";
 import { PiSpawnBudget } from "../dist/pi/spawn-budget.js";
 const root=fileURLToPath(new URL("../../..",import.meta.url));
 const cli=resolve(root,"node_modules/@earendil-works/pi-coding-agent/dist/cli.js");
@@ -159,6 +160,14 @@ for(const scenario of ["duplicate-invalid","duplicate-valid","invalid"]) test(`R
   const entries=await f.entries(), rows=await f.records();
   const expected=2; // Only the second, valid batch may start.
   assert.equal(childRequests(rows).length,expected);
+  for (const { id, transcript } of rows.filter(row => row.point === "request")) {
+    const messages = JSON.parse(transcript);
+    const tools = getCurrentTools(messages).map(tool => tool.name);
+    assert.ok(tools.includes("spine_open"));
+    assert.equal(tools.includes("spine_spawn"), id === "parent");
+    assert.equal(getCurrentSystemPrompt(messages).includes("spine_spawn"), id === "parent");
+    if (id !== "parent") assert.doesNotMatch(transcript, /Use spine_spawn/);
+  }
   assert.equal(arrivalEntries(entries).length,expected);
   assert.equal(rows.filter(r=>request(r,"parent")).length,3);
   const results=entries.filter(e=>e.message?.role==="toolResult").map(e=>e.message);

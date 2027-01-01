@@ -325,7 +325,7 @@ function activatePiExtension(
     create: (thread: string) => createNodeSpineRuntime({
       thread,
       features: ["jit", "spawn"],
-      configToml,
+      configToml: slot.budget?.depthExhausted ? withoutSpawnGuidance(configToml) : configToml,
     }),
   };
 
@@ -387,7 +387,9 @@ function activatePiExtension(
           throw new Error(`Pi compaction plugin conflict: @spinejit/pi-spinejit cannot load with ${claim.owner}. Enable only one compaction plugin.`);
         }
       }
-      if (previousMode === "st") registerSpineTools(pi, slot, configToml);
+      // Only inherited depth is permanent. A busy ledger is never a reason
+      // to hide tools from a later request.
+      if (previousMode === "st" || slot.budget.depthExhausted) registerSpineTools(pi, slot, configToml);
     }
     slot.mode = mode;
   });
@@ -436,7 +438,7 @@ function registerSpineTools(
       // children start after this turn commits their births (turn_end).
       pi.registerTool({
         name: tool.name,
-        exposure,
+        exposure: slot.budget?.depthExhausted ? "hidden" : exposure,
         label: tool.label,
         description: tool.description,
         parameters: Type.Unsafe({ ...tool.parameters, properties: { ...schema.properties, tasks: { ...schema.properties.tasks, minItems: PI_SPAWN_MIN_TASKS, maxItems: PI_SPAWN_MAX_TASKS } } }),
@@ -772,6 +774,12 @@ function registerLifecycleHandlers(
           const tasks = decodeSpawnTasks(event.input);
           if (new Set(tasks.map(task => task.summary.trim())).size !== tasks.length) {
             return { block: true, reason: "Give each spine_spawn task a unique summary." };
+          }
+          // Pi sends one complete assignment as a single argv string.
+          // The SDK already bounds the prompt, identity and all peer names,
+          // but Node cannot transport a NUL anywhere in that argument.
+          if (tasks.some(task => task.summary.includes("\0") || task.prompt.includes("\0"))) {
+            return { block: true, reason: "Remove NUL characters from spine_spawn summaries and prompts." };
           }
           ownedReservation = slot.budget!.reserve(tasks.length);
           slot.reserved = ownedReservation;
@@ -1565,6 +1573,15 @@ function childRuntimeFlags(ctx: ExtensionContext): string[] {
   return flags;
 }
 
+/** Suppress the optional SDK Spawn advice, never the same words inside a task or peer name. */
+function childAssignment(task: SpawnTask, peers: readonly SpawnTask[], canSpawn: boolean): string {
+  const assignment = spineChildAssignmentText(task, peers);
+  if (canSpawn) return assignment;
+  const advice = " Use spine_spawn only when this assignment itself has two or more independent parallel sub-assignments.";
+  const index = assignment.lastIndexOf(advice, assignment.length - task.prompt.length - advice.length);
+  return index < 0 ? assignment : assignment.slice(0, index) + assignment.slice(index + advice.length);
+}
+
 /** One attempt of one child: a fresh session from the birth prefix, or the same session continued. */
 async function executePiChild(
   pi: ExtensionAPI,
@@ -1577,14 +1594,15 @@ async function executePiChild(
   child: SpawnChildContext,
   sessionIds: Map<number, string>,
   compactionMode: PiCompactionOwnership,
+  budgetFlag: string,
+  canSpawn: boolean,
   childInvocation?: PiChildInvocationFactory,
-  budgetFlag?: string,
 ): Promise<SpawnChildTerminal> {
   const producer = child.producer.join(".");
   const destPath = childSessionPath(scope, birth, child.attempt);
   let sessionId: string;
   let prompt: string;
-  const assignment = spineChildAssignmentText(task, peers);
+  const assignment = childAssignment(task, peers, canSpawn);
   if (child.mode === "initial" || child.mode === "retry") {
     if (prefix === null) throw new Error(`Pi Spawn child ${producer} has no birth context to start from`);
     sessionId = await writeChildPrefixSession({
@@ -1649,7 +1667,7 @@ async function executePiChild(
   const childCompactionArgs = compactionMode === "host" && usesCanonicalModule
     ? [`--${CHILD_COMPACTION_FLAG}=host`]
     : [];
-  const tools = pi.getActiveTools();
+  const tools = pi.getActiveTools().filter(name => canSpawn || name !== "spine_spawn");
   if (child.signal.aborted) return { outcome: "aborted", diagnostic: "child cancelled before invocation" };
   const result = await pi.exec(
     invocation.command,
@@ -1663,9 +1681,9 @@ async function executePiChild(
       ...extraExtensionPaths.flatMap((path) => ["--extension", path]),
       `--${CHILD_FLAG}=true`,
       `--${PARENT_PID_FLAG}=${process.pid}`,
-      ...(budgetFlag === undefined ? [] : [budgetFlag]),
+      budgetFlag,
       ...childCompactionArgs,
-      // The child runs with exactly the parent's active tools.
+      // Never add tools to the parent's active set.
       ...(tools.length === 0 ? ["--no-tools"] : ["--tools", tools.join(",")]),
       ...childRuntimeFlags(ctx),
       prompt,
@@ -1835,7 +1853,8 @@ function launchChildren(
             if (child.signal.aborted) return { outcome: "aborted", diagnostic: "child cancelled before invocation" };
             prefix ??= leaf === null ? [] : ctx.sessionManager.getBranch(leaf);
             if (leaf !== null && prefix.at(-1)?.id !== leaf) throw new Error("Pi Spawn birth context is unavailable");
-            return executePiChild(pi, ctx, scope, ref, prefix, peers, task, child, sessionIds, compactionMode, childInvocation, budget.childFlag(reservation));
+            return executePiChild(pi, ctx, scope, ref, prefix, peers, task, child, sessionIds, compactionMode,
+              budget.childFlag(reservation), budget.depth + 1 < budget.limits.maxDepth, childInvocation);
           },
         },
       }).catch(cause => toArrival(birth.producer, {

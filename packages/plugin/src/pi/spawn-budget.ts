@@ -63,6 +63,7 @@ export class PiSpawnBudget {
     return retryLedgerLock(() => PiSpawnBudget.inherit(encoded));
   }
   get depth(): number { return this.identity.slot.split("/").length - 1; }
+  get depthExhausted(): boolean { return this.depth >= this.limits.maxDepth; }
   childFlag(slot: string): string {
     return `--${BUDGET_FLAG}=${JSON.stringify({ directory: this.identity.directory, slot })}`;
   }
@@ -71,7 +72,7 @@ export class PiSpawnBudget {
     if (!Number.isInteger(count) || count < PI_SPAWN_MIN_TASKS || count > PI_SPAWN_MAX_TASKS) {
       throw new Error("Spine Spawn requires 2–3 tasks per batch.");
     }
-    if (this.depth >= this.limits.maxDepth) throw new Error("Spine Spawn maximum agent depth reached.");
+    if (this.depthExhausted) throw new Error("Spine Spawn maximum agent depth reached.");
     return this.update((ledger) => {
       this.reapOrphans(ledger);
       if (!ledger.slots.includes(this.identity.slot) || ledger.retired?.includes(this.identity.slot) ||
