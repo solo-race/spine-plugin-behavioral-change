@@ -424,7 +424,7 @@ function registerSpineTools(
   pi: ExtensionAPI,
   slot: MutableSessionSlot,
   configToml: string,
-  exposure: "direct" | "hidden" = "direct",
+  exposure: "model-only" | "hidden" = "model-only",
 ): void {
   for (const tool of loadCanonicalSpineTools(configToml)) {
     const name = tool.name;
@@ -466,6 +466,9 @@ function registerSpineTools(
       label: tool.label,
       description: tool.description,
       parameters: tool.parameters,
+      // Pi 1.1 otherwise prepares the whole batch before executing any
+      // candidate, so a later call cannot know whether the first failed.
+      executionMode: "sequential",
       renderShell: "self",
       async execute(_toolCallId, params) {
         return toolResult(admittedToolResult(slot, name, params as unknown as Record<string, unknown>));
@@ -658,6 +661,14 @@ function registerLifecycleHandlers(
       if (event.message.role === "user" || event.message.role === "custom") {
         await observePersistedPiSources(session);
       }
+      // A later extension can veto after we staged the operation. Pi skips
+      // tool_result for vetoes but emits message_end for every tool outcome,
+      // after result hooks and before preparing the next sequential call.
+      if (message.role === "toolResult" && isSpineToolName(message.toolName)) {
+        const succeeded = !message.isError && !ctx.signal?.aborted;
+        const finished = await session.lifecycle.finishToolCall(message.toolCallId, succeeded, message.toolName);
+        if (finished && !succeeded && message.toolName === "spine_spawn") await releaseReservation(slot);
+      }
       await session.lifecycle.observeMessage(message as PiAgentMessage);
     });
     if (message !== event.message) return { message };
@@ -747,16 +758,22 @@ function registerLifecycleHandlers(
   });
   pi.on("tool_call", async (event, ctx) => {
     if (slot.mode !== "sdk") return;
+    if (!isSpineToolName(event.toolName)) return;
+    if (ctx.signal?.aborted) return { block: true, reason: "Spine sampling cancelled." };
     if (event.toolName === "spine_spawn" && slot.reserved !== undefined) {
       return { block: true, reason: "Only one Spine Spawn batch per response." };
     }
     let ownedReservation: string[] | undefined;
     try {
-      const admission = controlToolAdmission(slot, ctx, event.toolName, event.input);
+      const admission = controlToolAdmission(slot, ctx, event.toolCallId, event.toolName, event.input);
       if (admission !== undefined) return admission;
       if (event.toolName === "spine_spawn") {
         try {
-          ownedReservation = slot.budget!.reserve(decodeSpawnTasks(event.input).length);
+          const tasks = decodeSpawnTasks(event.input);
+          if (new Set(tasks.map(task => task.summary.trim())).size !== tasks.length) {
+            return { block: true, reason: "Give each spine_spawn task a unique summary." };
+          }
+          ownedReservation = slot.budget!.reserve(tasks.length);
           slot.reserved = ownedReservation;
         } catch (cause) {
           return { block: true, reason: (cause instanceof Error ? cause.message : String(cause)) + " Use sequential Spine branches." };
@@ -769,7 +786,13 @@ function registerLifecycleHandlers(
       );
       return undefined;
     } catch (cause) {
-      if (ownedReservation !== undefined && slot.reserved === ownedReservation) await releaseReservation(slot);
+      if (ownedReservation !== undefined && slot.reserved === ownedReservation) {
+        try { await releaseReservation(slot); }
+        catch (error) {
+          faultAndAbort(pi, slot, ctx, { hook: "tool_call", stage: "release_reservation" }, error);
+          return { block: true, reason: "Spine Spawn reservation cleanup failed", terminate: true };
+        }
+      }
       if (cause instanceof PiSpineToolLimitError) {
         return { block: true, reason: cause.message };
       }
@@ -777,17 +800,8 @@ function registerLifecycleHandlers(
         return { block: true, reason: cause.cause.message };
       }
       faultAndAbort(pi, slot, ctx, { hook: "tool_call", stage: "register_tool_call" }, cause);
-      if ((PI_SPINE_TOOL_NAMES as readonly string[]).includes(event.toolName)) {
-        return { block: true, reason: "Spine lifecycle fault", terminate: true };
-      }
-      return undefined;
+      return { block: true, reason: "Spine lifecycle fault", terminate: true };
     }
-  });
-  pi.on("tool_result", async (event, ctx) => {
-    if (slot.mode !== "sdk") return;
-    await guardHook(pi, slot, ctx, { hook: "tool_result", stage: "finish_tool_call" }, async () => {
-      await (await requireSession(slot)).lifecycle.finishToolCall(event.toolCallId, !event.isError);
-    });
   });
   pi.on("turn_end", async (event, ctx) => {
     if (slot.mode !== "sdk") return;
@@ -1681,23 +1695,23 @@ const CONTROL_TOOLS = ["spine_open", "spine_close", "spine_next", "spine_spawn"]
 function controlToolAdmission(
   slot: MutableSessionSlot,
   ctx: ExtensionContext,
-  toolName: string,
+  toolCallId: string,
+  toolName: SpineToolName,
   input: Record<string, unknown>,
 ): { block: true; reason: string } | undefined {
-  if (!CONTROL_TOOLS.includes(toolName as (typeof CONTROL_TOOLS)[number])) return undefined;
   if (toolName === "spine_spawn" && !slot.spawnEnabled) {
     return { block: true, reason: "spine_spawn is disabled (enableSpawn: false)" };
   }
-  operationFromPiToolCall(toolName as (typeof CONTROL_TOOLS)[number], input);
+  operationFromPiToolCall(toolName, input);
   const fault = slot.fault ?? slot.current?.lifecycle.fault ?? null;
   if (fault !== null) {
     const detail = fault instanceof Error ? fault.message : String(fault);
     return { block: true, reason: `Spine durability is faulted: ${detail}` };
   }
   if (slot.current === null) return undefined;
-  const reason = spineToolRefusal(
+  const reason = slot.current.lifecycle.responseRefusal(toolCallId, toolName) ?? spineToolRefusal(
     slot.current.latestContext.projection,
-    toolName as (typeof CONTROL_TOOLS)[number],
+    toolName,
     enteredArrivals(slot.current.branch.read().sources),
     (ctx.sessionManager.getHeader() as { birth?: number[] } | null)?.birth ?? null,
     slot.current.lifecycle.responseCalls,

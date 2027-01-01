@@ -15,7 +15,7 @@ import {
   type SpineHostAdapter,
   type SpineToolName,
 } from "@spinejit/spine-sdk/host";
-import { isPiHostSystemMessage, PiSourceBindings, sourceObservation, type PiAgentMessage } from "./messages.js";
+import { isPiHostSystemMessage, PiSourceBindings, sourceObservation, type PiAgentMessage, type PiToolCall } from "./messages.js";
 
 export const PI_SPINE_TOOL_NAMES = SPINE_TOOL_NAMES;
 
@@ -34,8 +34,7 @@ export class PiSamplingLifecycleError extends Error {
 }
 
 /**
- * Admission denial for a second Spine tool call in one sampling: the core admits
- * one Spine operation per sampling. Not a lifecycle fault.
+ * Admission denial while a Spine operation is pending or has succeeded. Not a lifecycle fault.
  */
 export class PiSpineToolLimitError extends Error {
   constructor(staged: SpineToolName) {
@@ -55,8 +54,9 @@ export class PiSamplingLifecycle {
   #previewInFlight: Promise<void> | null = null;
   #samplingActive = false;
   #staged: SpineToolName | null = null;
-  /** Tool calls in the current sampling's model response. */
-  #responseCalls = 0;
+  // Immutable identities, in response order, including calls Pi will reject
+  // during schema validation (those never reach tool_call).
+  #response: Pick<PiToolCall, "id" | "name">[] = [];
   #fault: unknown = null;
 
   constructor(
@@ -75,15 +75,32 @@ export class PiSamplingLifecycle {
     return this.#fault ?? this.#adapter.fault;
   }
 
-  /** Tool calls in the current sampling's model response, so far. */
   get responseCalls(): number {
-    return this.#responseCalls;
+    return this.#response.length;
+  }
+
+  responseRefusal(id: string, name: SpineToolName): string | null {
+    const calls = this.#response;
+    if (name === "spine_spawn") {
+      if (calls.some(call => isSpineToolName(call.name) && call.name !== name)) {
+        return "Call spine_spawn separately from spine_open, spine_close and spine_next.";
+      }
+      if (calls.filter(call => call.name === name).length > 1) {
+        return "Use only one spine_spawn per response. Combine the tasks in one batch.";
+      }
+    }
+    if (calls.length > 0 && !calls.some(call => call.id === id && call.name === name)) {
+      return "This Spine call does not match the current response. Retry the call.";
+    }
+    return null;
   }
 
   async observeMessage(message: PiAgentMessage): Promise<void> {
     if (isPiHostSystemMessage(message)) return;
     if (message.role === "assistant" && this.#samplingActive) {
-      this.#responseCalls = message.content.filter((part) => part.type === "toolCall").length;
+      this.#response = message.content
+        .filter((part) => part.type === "toolCall")
+        .map(({ id, name }) => ({ id, name }));
     }
     await this.#guard(async () => {
       const observation = sourceObservation(message, this.#nextBoundary);
@@ -205,7 +222,7 @@ export class PiSamplingLifecycle {
       this.#samplingActive = true;
       this.#executions.clear();
       this.#staged = null;
-      this.#responseCalls = 0;
+      this.#response = [];
     });
   }
 
@@ -239,13 +256,19 @@ export class PiSamplingLifecycle {
     return true;
   }
 
-  async finishToolCall(toolCallId: string, succeeded: boolean): Promise<boolean> {
+  async finishToolCall(toolCallId: string, succeeded: boolean, name?: SpineToolName): Promise<boolean> {
     if (!this.#executions.has(toolCallId)) {
       return false;
     }
     await this.#guard(async () => {
+      if (name !== undefined && name !== this.#staged) {
+        throw new PiSamplingLifecycleError("Spine result does not match the pending tool");
+      }
       await this.#adapter.finishExecution(toolCallId, succeeded);
       this.#executions.delete(toolCallId);
+      // The SDK omits unsuccessful executions from the commit. Only after
+      // finishExecution confirms failure is another candidate admissible.
+      if (!succeeded) this.#staged = null;
     });
     return true;
   }
@@ -275,6 +298,8 @@ export class PiSamplingLifecycle {
         assistantInputTokens(turn.message),
       );
       this.#samplingActive = false;
+      this.#staged = null;
+      this.#response = [];
       if (result.type === "committed" && this.#contextVersion === targetVersion) {
         this.#publishedContextVersion = targetVersion;
       }

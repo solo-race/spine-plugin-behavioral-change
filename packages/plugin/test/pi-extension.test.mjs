@@ -1542,7 +1542,9 @@ for (const beside of ["alone", "beside a refused call"]) test(`a rewritten Spawn
   createPiExtension()(pi.api);
   await pi.emit("session_start", { type: "session_start", reason: "new" }, ctx.context);
   await pi.emit("message_end", { type: "message_end", message: user("request") }, ctx.context);
-  const refused = beside === "alone" ? [] : [{ id: "refused", name: "spine_close", input: { memory: "WRONG" } }];
+  // A refused ordinary tool can accompany Spawn. A control tool would exclude Spawn entirely.
+  pi.api.on("tool_call", event => event.toolCallId === "refused" ? { block: true, reason: "denied" } : undefined);
+  const refused = beside === "alone" ? [] : [{ id: "refused", name: "read", input: { path: "denied" } }];
   const inFlight = sample(pi, ctx, [...refused, { id: "spawn-1", name: "spine_spawn", input: { tasks: SPAWN_TASKS } }]);
   await until(() => children.length === 2);
   await Promise.all(children.map((child,index) => child.reply(`memory ${index}`)));
@@ -2075,7 +2077,7 @@ test("WASM-backed extension blocks spawn mixed with open without aborting the se
   assert.equal(openAdmission, undefined);
   assert.deepEqual(spawnAdmission, {
     block: true,
-    reason: "only one Spine tool call is allowed per model response; spine_open already ran in this one",
+    reason: "Call spine_spawn separately from spine_open, spine_close and spine_next.",
   });
   assert.equal(ctx.aborts, 0);
 

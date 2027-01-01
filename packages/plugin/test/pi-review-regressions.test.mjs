@@ -157,11 +157,12 @@ for(const scenario of ["duplicate-invalid","duplicate-valid","invalid"]) test(`R
   r.send({id:"prompt",type:"prompt",message:"start"});
   await r.until(()=>r.events.some(e=>e.type==="agent_end"));
   const entries=await f.entries(), rows=await f.records();
-  const expected=scenario==="invalid"?2:4;
+  const expected=2; // Only the second, valid batch may start.
   assert.equal(childRequests(rows).length,expected);
   assert.equal(arrivalEntries(entries).length,expected);
   assert.equal(rows.filter(r=>request(r,"parent")).length,3);
-  assert.ok(entries.some(e=>e.message?.role==="toolResult"&&e.message.isError));
+  const results=entries.filter(e=>e.message?.role==="toolResult").map(e=>e.message);
+  assert.deepEqual(results.map(m=>m.isError),scenario==="invalid"?[true,false]:[true,true,false]);
   assert.equal(entries.filter(e=>e.customType==="spine.fault.v1").length,0);
 });
 
@@ -499,4 +500,75 @@ for(const [start,expected] of [
     await check(attempt+2);
     resumed.proc.kill("SIGTERM");await resumed.proc.closed;
   }
+});
+
+test("real Pi: response-wide control admission, sequential fallback and nested tool isolation", {timeout: 30000}, async t => {
+  const f = await fixture(t);
+  const call = (id, name, args = {}) => ({type: "toolCall", id, name, arguments: args});
+  const open = id => call(id, "spine_open", { goal: id });
+  const next = id => call(id, "spine_next", { goal: id, memory: "done" });
+  const close = id => call(id, "spine_close", { memory: "done" });
+  const spawn = (id, peer = "beta") => call(id, "spine_spawn", {
+    tasks: [{ summary: "alpha", prompt: "work a" }, { summary: peer, prompt: "work b" }],
+  });
+  // The second column names the only successful control, if any. The third
+  // column is the actual projected cursor after the WASM sampling commit.
+  const cases = [
+    [[call("nested", "probe"), call("code", "codemode", {
+      code: 'text([["spine_open","spine_close","spine_next","spine_spawn"].some(name => name in tools), await tools.ping({})].join(":"))',
+    })], null, "1"],
+    [[spawn("s1"), open("o1"), call("p1", "ping")], "o1", "1.1"],
+    [[next("n1"), spawn("s2")], "n1", "1.2"],
+    [[spawn("s3"), close("c1")], null, "1.2"],
+    [[close("c2"), call("p2", "ping")], null, "1.2"],
+    [[spawn("s4"), spawn("s5")], null, "1.2"],
+    [[spawn("s6", " alpha ")], null, "1.2"],
+    [[spawn("spawn-veto")], null, "1.2"],
+    [[call("invalid", "spine_open"), call("blank", "spine_open", { goal: " " }), open("o2")], "o2", "1.2.1"],
+    [[open("veto"), next("n2")], "n2", "1.2.2"],
+    [[open("failed"), open("o3")], "o3", "1.2.2.1"],
+    [[open("denied"), next("n3")], "n3", "1.2.2.2"],
+    [[close("mixed-close"), open("o4"), open("blocked")], "o4", "1.2.2.2.1"],
+    [[close("c3")], "c3", "1.2.2.2"],
+  ];
+  await writeFile(f.gate, JSON.stringify(cases.map(([calls]) => calls)));
+  const extension = fileURLToPath(new URL("./fixtures/admission.mjs", import.meta.url));
+  const run = f.launch("matrix", { extensions: [extension, "builtin:codemode"], args: ["--tools", "+codemode"] });
+  run.send({id:"start", type:"prompt", message:"start"});
+  await run.until(() => run.events.some(e => e.type === "agent_end"));
+  const entries = await f.entries();
+  const trace = entries.filter(e => e.customType === "admission.trace").map(e => e.data);
+  const executions = entries.filter(e => e.data?.record?.type === "sampling_commit")
+    .map(e => e.data.record.record.executions.map(x => x.origin.execution_ref));
+  const results = entries.filter(e => e.message?.role === "toolResult").map(e => e.message);
+  const byId = id => results.find(m => m.toolCallId === id);
+  assert.deepEqual(entries.filter(e => e.customType === "spine.fault.v1"), [], run.stderr());
+  assert.deepEqual(trace.filter(e => e.step === "unexpected-child"), []);
+  assert.deepEqual(executions, [...cases.map(([,id]) => id ? [id] : []), []]);
+  assert.deepEqual(trace.filter(e => e.step === "commit").map(e => e.id),
+    [...cases.map(([, , cursor]) => cursor), cases.at(-1)[2]]);
+  assert.deepEqual(results.map(m => m.toolCallId), cases.flatMap(([calls]) => calls.map(c => c.id)));
+  for (const [calls, winner] of cases) for (const { id, name } of calls) {
+    assert.equal(byId(id).isError, name.startsWith("spine_") && id !== winner, JSON.stringify(byId(id)));
+  }
+  // Even a veto has a result message before the next candidate starts.
+  const order = trace.map(({ step, id }) => step + ":" + id);
+  const first = order.indexOf("assistant:veto,n2");
+  assert.deepEqual(order.slice(first, first + 8), [
+    "assistant:veto,n2", "call:veto", "end:veto", "call:n2",
+    "execute:n2", "result:n2", "end:n2", "commit:1.2.2",
+  ]);
+  const steps = id => trace.filter(e => e.id === id && ["execute", "call", "result"].includes(e.step)).map(e => e.step);
+  assert.deepEqual(steps("invalid"), []); // schema rejects before tool_call
+  assert.deepEqual(steps("veto"), ["call"]);
+  assert.deepEqual(steps("failed"), ["call", "execute", "result"]);
+  for (const id of ["s1","s2","s3","s4","s5","s6","blank","blocked"]) assert.deepEqual(steps(id), []);
+  assert.match(byId("s6").content[0].text, /unique|duplicate/i);
+  for (const id of ["c1", "c2", "mixed-close"]) assert.match(byId(id).content[0].text, /only tool call/);
+  const nested = byId("nested").details;
+  for (const name of ["spine_open","spine_close","spine_next","spine_spawn"]) {
+    assert.deepEqual(nested[name], {isError: true, text: `Tool ${name} not found`});
+  }
+  assert.deepEqual(nested.ping, {isError: false, text: "pong"});
+  assert.match(byId("code").content.map(c => c.text).join(""), /false:pong/);
 });
