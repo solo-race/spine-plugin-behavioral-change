@@ -95,7 +95,7 @@ import {
   type PiCompactionOwnership,
   type PiSpineArchiveEntry,
 } from "./protocol.js";
-import { LivePiBranch, planPiBranch } from "./branch.js";
+import { LivePiBranch, MissingPiParentError, planPiBranch } from "./branch.js";
 import {
   recoverPiSession,
   type PiReplaySource,
@@ -1931,7 +1931,10 @@ function faultAndAbort(
 ): void {
   const firstFault = slot.fault === null;
   slot.fault ??= cause;
-  if (firstFault) {
+  if (firstFault && cause instanceof MissingPiParentError) {
+    // A diagnostic appended here would itself descend from the broken chain.
+    console.error(cause.message);
+  } else if (firstFault) {
     const diagnostic = {
       schema: "spine.fault/v1",
       ...boundary,
@@ -1961,7 +1964,9 @@ function abortAndNotify(slot: MutableSessionSlot, ctx: ExtensionContext): void {
   ctx.abort();
   if (!slot.notified && ctx.hasUI) {
     slot.notified = true;
-    ctx.ui.notify("Spine faulted; current Pi operation aborted", "error");
+    const message = slot.fault instanceof MissingPiParentError
+      ? slot.fault.message : "Spine faulted; current Pi operation aborted";
+    ctx.ui.notify(message, "error");
   }
 }
 

@@ -12,6 +12,7 @@ import extension, {
   SPINE_CANONICAL_PLUGIN_MANIFEST,
 } from "../dist/pi/extension.js";
 import { createNodeSpineRuntime } from "@spinejit/spine-sdk/node";
+import { LivePiBranch } from "../dist/pi/branch.js";
 import { resolvePiInvocation } from "../dist/pi/invocation.js";
 import { PI_SPINE_CONFIG } from "../dist/pi/config.js";
 import { PiSpawnBudget } from "../dist/pi/spawn-budget.js";
@@ -284,6 +285,44 @@ test("Pi isolates the next request from edits to returned messages and the obser
   const next = await requestContext(pi, ctx.context);
   assert.deepEqual(contents(next.messages), ["[U1]\noriginal", "reply"]);
   assert.equal(ctx.aborts, 0);
+});
+
+test("branch replay checks ancestry before compaction and never projects a detached tail", () => {
+  const manager = SessionManager.inMemory();
+  assert.deepEqual(LivePiBranch.open(manager, "host").live.read().entries, []);
+  const root = manager.appendMessage(user("summarized"));
+  const kept = manager.appendMessage(user("kept"));
+  manager.appendCompaction("checkpoint", kept, 500);
+  const { live } = LivePiBranch.open(manager, "host");
+  assert.equal(live.read().entries[0].parentId, root);
+
+  // A later checkpoint forces a replan. The projection fallback must not
+  // hide a missing parent in the summarized history.
+  manager.getEntry(root).parentId = "lost-parent";
+  manager.appendCompaction("later", kept, 600);
+  assert.throws(() => live.forProjection(), /Pi session branch is missing parent lost-parent/);
+  assert.throws(() => LivePiBranch.open(manager, "spine"), /Pi session branch is missing parent lost-parent/);
+});
+
+test("a missing Pi parent aborts before replay without appending a fault to the broken branch", async t => {
+  const manager = SessionManager.inMemory();
+  const id = manager.appendMessage(user("detached"));
+  manager.getEntry(id).parentId = "missing-id";
+  const pi = mockPi();
+  const ctx = extensionContext();
+  ctx.context.sessionManager = manager;
+  const stderr = t.mock.method(console, "error", () => {});
+  createPiExtension()(pi.api);
+  t.after(() => pi.emit("session_shutdown", { type: "session_shutdown" }, ctx.context));
+
+  await pi.emit("session_start", { type: "session_start", reason: "resume" }, ctx.context);
+  assert.equal(ctx.aborts, 1);
+  assert.deepEqual(await requestContext(pi, ctx.context), { messages: [] });
+  assert.equal(ctx.aborts, 2);
+  const message = "Pi session branch is missing parent missing-id";
+  assert.deepEqual(ctx.notifications, [[message, "error"]]);
+  assert.deepEqual(stderr.mock.calls.map(call => call.arguments), [[message]]);
+  assert.deepEqual(pi.entries, []);
 });
 
 test("ordinary sampling sees kept edits and silent messages without rereading summarized history", async (t) => {

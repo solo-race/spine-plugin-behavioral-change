@@ -39,7 +39,9 @@ export default createPiExtension({ spawnLimits: { maxAgents: 6, maxDepth: 2 } })
 This quota covers only Spine Spawn descendants; ordinary multiagent plugins
 remain independent. DSH retains its original behavior. Abrupt restart recovers
 completed child records and reports uncertain work without automatically
-repeating it. RPC callers can observe `spine.spawn.status.v1` and
+repeating it. If Pi's active branch is missing a parent entry, Spine stops
+before the first model request and reports the missing ID rather than
+continuing with only the tail of the conversation. RPC callers can observe `spine.spawn.status.v1` and
 `spine.fold_degraded.v1` custom session entries.
 
 ## Turning Spawn off

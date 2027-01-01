@@ -48,8 +48,17 @@ interface BranchView {
 
 type BranchReader = ExtensionContext["sessionManager"];
 
+// A disconnected branch cannot use forProjection's pending-compaction fallback.
+export class MissingPiParentError extends Error {}
+
 function readBranch(manager: BranchReader, mode: PiCompactionOwnership) {
   const entries = manager.getBranch();
+  // Pi stops walking at a missing entry. Check the full path, not the retained
+  // window, whose first entry can legitimately point outside the window.
+  const parent = entries[0]?.parentId;
+  if (parent != null && typeof manager.getEntry === "function" && !manager.getEntry(parent)) {
+    throw new MissingPiParentError(`Pi session branch is missing parent ${parent}`);
+  }
   const plan = planPiBranch(manager.getSessionId(), entries, mode);
   let checkpoint = entries.length - 1;
   while (checkpoint >= 0 && entries[checkpoint]!.type !== "compaction") checkpoint--;
