@@ -290,8 +290,10 @@ test("R1: real RPC resume twice after oversized child result",{timeout:45000},as
   }
 });
 
-for(const descendantState of ["unclaimed","dead","live"]) test(`R7: process retry revokes stale reservations, descendant=${descendantState}`,{timeout:15000},async t=>{
-  const budget=PiSpawnBudget.root({maxAgents:5,maxDepth:2});
+for(const descendantState of ["unclaimed","dead","live","zombie"]) test(`R7: process retry revokes stale reservations, descendant=${descendantState}`,{
+  timeout:15000,skip:descendantState==="zombie" && process.platform!=="linux",
+},async t=>{
+  const budget=PiSpawnBudget.root({maxAgents:6,maxDepth:2});
   const [a,b]=budget.reserve(2);
   const encoded=slot=>budget.childFlag(slot).slice("--spine-budget=".length);
   const directory=JSON.parse(encoded(a)).directory;
@@ -318,8 +320,23 @@ for(const descendantState of ["unclaimed","dead","live"]) test(`R7: process retr
   const old=await worker(script,[encoded(a)]);
   const credentials=JSON.parse(old.line);
   let keeper;
-  if(descendantState!=="unclaimed")keeper=await worker(`import {PiSpawnBudget} from ${JSON.stringify(budgetModule)};
-    PiSpawnBudget.inherit(process.argv[1]);console.log("claimed");process.stdin.resume();`,[credentials[0]]);
+  const claim=`import {PiSpawnBudget} from ${JSON.stringify(budgetModule)};
+    process.title="test) Z worker";
+    PiSpawnBudget.inherit(process.argv[1]);console.log(process.pid);`;
+  const reap=join(directory,"reap");
+  const zombie=pid=>readFileSync(`/proc/${pid}/stat`,"utf8").split(") ").at(-1).startsWith("Z ");
+  if(descendantState==="zombie"){
+    // Block this intermediate Node event loop so libuv cannot reap its
+    // exited child until after the replacement has used the freed capacity.
+    keeper=await worker(`import {spawn} from "node:child_process";
+      import {existsSync} from "node:fs";
+      spawn(process.execPath,["--input-type=module","-e",${JSON.stringify(claim)},process.argv[1]],{stdio:"inherit"});
+      const wait=new Int32Array(new SharedArrayBuffer(4)), end=Date.now()+10000;
+      while(!existsSync(process.argv[2]) && Date.now()<end) Atomics.wait(wait,0,0,10);`,[credentials[0],reap]);
+    for(let i=0;i<500&&!zombie(keeper.line);i++)await delay(10);
+    assert.ok(zombie(keeper.line),"expected an exited but unreaped worker");
+    process.kill(Number(keeper.line),0);
+  }else if(descendantState!=="unclaimed")keeper=await worker(claim+"process.stdin.resume();",[credentials[0]]);
   if(descendantState==="dead"){keeper.proc.kill("SIGKILL");await keeper.closed;}
   old.proc.kill("SIGKILL");await old.closed;
   await budget.release([b]);
@@ -335,8 +352,34 @@ for(const descendantState of ["unclaimed","dead","live"]) test(`R7: process retr
     assert.throws(()=>budget.reserve(2),/capacity/);
     keeper.proc.kill("SIGKILL");await keeper.closed;
   }
-  await replacement.release(fresh);
+  // Keep both new tasks reserved: only four of six positions should be in use.
   assert.equal(budget.reserve(2).length,2);
+  if(descendantState==="zombie"){
+    assert.ok(zombie(keeper.line));
+    await writeFile(reap,"");
+    await keeper.closed;
+  }
+  await replacement.release(fresh);
+});
+
+test("existing reservations retry ledger contention while a fresh batch fails immediately",async t=>{
+  const budget=PiSpawnBudget.root({maxAgents:6});
+  const slots=budget.reserve(2);
+  const credential=budget.childFlag(slots[0]).slice("--spine-budget=".length);
+  const {directory}=JSON.parse(credential);
+  t.after(()=>rm(directory,{recursive:true,force:true}));
+  const lock=join(directory,"lock"), ledger=join(directory,"ledger.json");
+  for(const operation of [()=>PiSpawnBudget.inheritWithRetry(credential),()=>budget.clearOwner(slots[0]),()=>budget.release(slots)]){
+    const before=await readFile(ledger,"utf8");
+    await mkdir(lock);
+    assert.throws(()=>budget.reserve(2),{code:"EEXIST"});
+    const unlock=delay(30).then(async()=>{
+      assert.equal(await readFile(ledger,"utf8"),before);
+      await rm(lock,{recursive:true});
+    });
+    await Promise.all([operation(),unlock]);
+  }
+  assert.deepEqual(JSON.parse(await readFile(ledger,"utf8")).slots,["root"]);
 });
 
 test("R2: parent joins explicit admission failure without running rejected worker",{timeout:25000},async t=>{

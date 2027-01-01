@@ -2,6 +2,7 @@ import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync
 import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 
 export interface PiSpawnLimits { maxAgents: number; maxDepth: number }
 export const PI_SPAWN_MIN_TASKS = 2;
@@ -10,6 +11,30 @@ const DEFAULTS = { maxAgents: 4, maxDepth: 1 };
 export const BUDGET_FLAG = "spine-budget";
 interface Ledger { limits: PiSpawnLimits; slots: string[]; pids: Record<string, number>; retired?: string[] }
 interface Identity { directory: string; slot: string }
+
+// Only existing reservations wait for the ledger lock. New batches fail closed immediately.
+async function retryLedgerLock<T>(operation: () => T): Promise<T> {
+  for (let attempt = 0; ; attempt++) {
+    try { return operation(); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST" || attempt >= 100) throw error;
+      await delay(10);
+    }
+  }
+}
+
+function stillRunning(pid: number): boolean {
+  try { process.kill(pid, 0); }
+  catch (error) { return (error as NodeJS.ErrnoException).code !== "ESRCH"; }
+  if (process.platform !== "linux") return true;
+  // kill(pid, 0) succeeds for unreaped children. The comm field can contain
+  // spaces and parentheses; only the state after its last ')' is authoritative.
+  try {
+    const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+    const end = stat.lastIndexOf(")");
+    return end < 0 || !stat.startsWith(" Z ", end + 1);
+  } catch { return true; } // Unknown state: keep counting this descendant.
+}
 
 /** One shared process tree, not one quota per child process. */
 export class PiSpawnBudget {
@@ -34,14 +59,8 @@ export class PiSpawnBudget {
     });
     return budget;
   }
-  static async inheritWithRetry(encoded: string): Promise<PiSpawnBudget> {
-    for (let attempt = 0; ; attempt++) {
-      try { return PiSpawnBudget.inherit(encoded); }
-      catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "EEXIST" || attempt >= 100) throw error;
-        await new Promise(resolve => setTimeout(resolve, 10));
-      }
-    }
+  static inheritWithRetry(encoded: string): Promise<PiSpawnBudget> {
+    return retryLedgerLock(() => PiSpawnBudget.inherit(encoded));
   }
   get depth(): number { return this.identity.slot.split("/").length - 1; }
   childFlag(slot: string): string {
@@ -64,44 +83,31 @@ export class PiSpawnBudget {
     });
   }
   async release(slots: readonly string[]): Promise<void> {
-    for (let attempt = 0; ; attempt++) {
-      try {
+    try {
+      await retryLedgerLock(() => {
         this.update((ledger) => {
           ledger.slots = ledger.slots.filter(slot => !slots.includes(slot));
           for (const slot of slots) delete ledger.pids[slot];
           this.reapOrphans(ledger);
         });
         if (PiSpawnBudget.read(this.identity.directory).slots.length === 0) rmSync(this.identity.directory, { recursive: true, force: true });
-        return;
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "EEXIST" || attempt >= 100) {
-          this.cleanupFault = error;
-          throw error;
-        }
-        await new Promise(resolve => setTimeout(resolve, 10));
-      }
+      });
+    } catch (error) {
+      this.cleanupFault = error;
+      throw error;
     }
   }
   /** Retry/Continue may replace a process only after its previous invocation exited. */
-  async clearOwner(slot: string): Promise<void> {
-    for (let attempt = 0; ; attempt++) {
-      try {
-        this.update(ledger => {
-          delete ledger.pids[slot];
-          // A replacement attempt never inherits the old process's pending
-          // reservations. Retire live descendants until their OS exit, but
-          // revoke unclaimed/dead reservations now.
-          const descendants = ledger.slots.filter(candidate => candidate.startsWith(slot + "/"));
-          ledger.retired = [...new Set([...(ledger.retired ?? []), ...descendants])];
-          this.reapOrphans(ledger);
-        });
-        return;
-      }
-      catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "EEXIST" || attempt >= 100) throw error;
-        await new Promise(resolve => setTimeout(resolve, 10));
-      }
-    }
+  clearOwner(slot: string): Promise<void> {
+    return retryLedgerLock(() => this.update(ledger => {
+      delete ledger.pids[slot];
+      // A replacement attempt never inherits the old process's pending
+      // reservations. Retire live descendants until their OS exit, but
+      // revoke unclaimed/dead reservations now.
+      const descendants = ledger.slots.filter(candidate => candidate.startsWith(slot + "/"));
+      ledger.retired = [...new Set([...(ledger.retired ?? []), ...descendants])];
+      this.reapOrphans(ledger);
+    }));
   }
   async closeRoot(): Promise<void> {
     if (this.depth === 0) await this.release(["root"]);
@@ -115,9 +121,7 @@ export class PiSpawnBudget {
       const parents = slot.split("/").slice(0, -1).map((_, i, parts) => parts.slice(0, i+1).join("/"));
       if (!ledger.retired?.includes(slot) && parents.every(parent => ledger.slots.includes(parent) && !ledger.retired?.includes(parent))) return true;
       const pid = ledger.pids[slot];
-      if (pid === undefined) return false;
-      try { process.kill(pid, 0); return true; }
-      catch (error) { return (error as NodeJS.ErrnoException).code !== "ESRCH"; }
+      return pid !== undefined && stillRunning(pid);
     });
     for (const slot of Object.keys(ledger.pids)) if (!ledger.slots.includes(slot)) delete ledger.pids[slot];
     if (ledger.retired !== undefined) ledger.retired = ledger.retired.filter(slot => ledger.slots.includes(slot));
