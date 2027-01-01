@@ -273,6 +273,13 @@ test("F1: foreign fragment swallows receipt; both restarts reject the missing pa
   r.send({id:"prompt",type:"prompt",message:"Delegate"});
   await r.until(()=>r.events.some(e=>e.type==="agent_settled"));
   assert.equal(r.events.find(e=>e.type==="agent_settled").aborted,true);
+  // Reload reuses Pi's memory index, which still contains the lost receipt.
+  r.send({id:"reload",type:"prompt",message:"/review-reload"});
+  await r.until(()=>r.events.some(e=>e.id==="reload"&&e.success));
+  r.send({id:"retry",type:"prompt",message:"Continue"});
+  await r.until(()=>r.events.filter(e=>e.type==="agent_settled").length===2);
+  assert.equal(r.events.findLast(e=>e.type==="agent_settled").aborted,true);
+  assert.match(r.stderr(),/could not verify a failed status append; reopen the Pi session from disk/);
   r.proc.kill("SIGTERM");await r.proc.closed;
 
   const {entries,badLines}=await readDamagedSession(f.session);

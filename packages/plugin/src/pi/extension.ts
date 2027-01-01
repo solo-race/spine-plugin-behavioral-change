@@ -95,7 +95,7 @@ import {
   type PiCompactionOwnership,
   type PiSpineArchiveEntry,
 } from "./protocol.js";
-import { LivePiBranch, MissingPiParentError, planPiBranch } from "./branch.js";
+import { LivePiBranch, needsPiReopen, planPiBranch, requirePiReopen, UnsafePiBranchError } from "./branch.js";
 import {
   recoverPiSession,
   type PiReplaySource,
@@ -616,6 +616,7 @@ function registerLifecycleHandlers(
   });
   pi.on("session_before_tree", ({ preparation }, ctx) => {
     // Pi can attach a summary or label to the target before session_tree runs.
+    if (needsPiReopen(ctx.sessionManager)) return { cancel: true };
     const target = ctx.sessionManager.getEntry(preparation.targetId);
     if (target?.type === "custom" && target.customType === SPAWN_STATUS &&
         (target.data as { unpersisted?: boolean } | undefined)?.unpersisted) {
@@ -1759,7 +1760,12 @@ function launchChildren(
       slot.fault = new Error(`Spine Spawn status not persisted: ${status}`, { cause });
       console.error("Spine Spawn status not persisted", status, cause);
       try { isolateStatusFragment(manager, snapshot, SPAWN_STATUS, data); }
-      catch (error) { console.error("Spine Spawn could not isolate the failed status append", error); }
+      catch (error) {
+        requirePiReopen(manager);
+        const message = "Spine Spawn could not isolate the failed status append; reopen the Pi session from disk";
+        slot.fault = new UnsafePiBranchError(message, { cause: slot.fault });
+        console.error(message, error);
+      }
       // Rewinding leaves our payload in Pi's tree by reference, even across
       // /reload. Mark it so /tree can't select that missing parent later.
       Object.assign(data, { unpersisted: true });
@@ -1935,7 +1941,7 @@ function faultAndAbort(
 ): void {
   const firstFault = slot.fault === null;
   slot.fault ??= cause;
-  if (firstFault && cause instanceof MissingPiParentError) {
+  if (firstFault && cause instanceof UnsafePiBranchError) {
     // A diagnostic appended here would itself descend from the broken chain.
     console.error(cause.message);
   } else if (firstFault) {
@@ -1968,7 +1974,7 @@ function abortAndNotify(slot: MutableSessionSlot, ctx: ExtensionContext): void {
   ctx.abort();
   if (!slot.notified && ctx.hasUI) {
     slot.notified = true;
-    const message = slot.fault instanceof MissingPiParentError
+    const message = slot.fault instanceof UnsafePiBranchError
       ? slot.fault.message : "Spine faulted; current Pi operation aborted";
     ctx.ui.notify(message, "error");
   }

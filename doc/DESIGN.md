@@ -308,12 +308,13 @@ also swallow the next extension's receipt. Before Pi commits those drafts,
 Spine appends a newline only if the same file grew at a line boundary by
 an exact byte prefix of the failed status entry. It never truncates the
 log or edits an unknown tail. If the tail cannot be isolated, Spine reports
-the error. On replay, before applying any compaction window, Spine rejects
+the error and requires reopening the session from disk: Pi's in-process
+`/reload` retains the index and may still show a lost receipt. On replay,
+before applying any compaction window, Spine rejects
 an active branch whose first entry refers to a missing parent and reports
 that ID without writing a fault to the disconnected branch.
 
-Pi retains the failed
-entry in memory, so Spine also vetoes `/tree` navigation to that entry
+Pi retains the failed entry in memory, so Spine also vetoes `/tree` navigation to that entry
 before Pi can attach a summary or label. Existing child
 session records remain the result source. A fold matching failure emits the
 durable `spine.fold_degraded.v1` custom entry and the ordinary warning

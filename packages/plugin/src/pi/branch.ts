@@ -48,16 +48,33 @@ interface BranchView {
 
 type BranchReader = ExtensionContext["sessionManager"];
 
-// A disconnected branch cannot use forProjection's pending-compaction fallback.
-export class MissingPiParentError extends Error {}
+// Unsafe branches cannot use forProjection's pending-compaction fallback.
+export class UnsafePiBranchError extends Error {}
+
+// Pi /reload replaces the extension but retains the in-memory header and index.
+// A disk reopen loads a fresh header. Never persist this marker in JSONL.
+const REOPEN_REQUIRED = Symbol.for("@spinejit/pi-spinejit/reopen-required");
+
+export function requirePiReopen(manager: BranchReader): void {
+  const header = manager.getHeader?.();
+  if (header) Reflect.defineProperty(header, REOPEN_REQUIRED, { value: true });
+}
+
+export function needsPiReopen(manager: BranchReader): boolean {
+  const header = manager.getHeader?.();
+  return !!header && REOPEN_REQUIRED in header;
+}
 
 function readBranch(manager: BranchReader, mode: PiCompactionOwnership) {
+  if (needsPiReopen(manager)) {
+    throw new UnsafePiBranchError("Spine could not verify a failed status append; reopen the Pi session from disk");
+  }
   const entries = manager.getBranch();
   // Pi stops walking at a missing entry. Check the full path, not the retained
   // window, whose first entry can legitimately point outside the window.
   const parent = entries[0]?.parentId;
   if (parent != null && typeof manager.getEntry === "function" && !manager.getEntry(parent)) {
-    throw new MissingPiParentError(`Pi session branch is missing parent ${parent}`);
+    throw new UnsafePiBranchError(`Pi session branch is missing parent ${parent}`);
   }
   const plan = planPiBranch(manager.getSessionId(), entries, mode);
   let checkpoint = entries.length - 1;
