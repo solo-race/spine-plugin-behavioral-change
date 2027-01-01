@@ -589,7 +589,7 @@ function registerLifecycleHandlers(
       const session = await beginSessionInitialization(slot, () =>
         initializeSession(pi, slot, ctx, runtimeFactory, compactionMode, onSessionReady));
       if (!session || session !== slot.current) return;
-      await recoverChildren(pi, ctx, slot, session, compactionMode, childInvocation);
+      recoverChildren(ctx, session);
       await joinChildren(session, ctx.signal);
       for (const arrival of drainArrivals(session)) deliverArrival(pi, slot, session, arrival, false);
       if (session === slot.current) renderSpineTree(ctx, slot, session);
@@ -1792,19 +1792,8 @@ function launchChildren(
   });
 }
 
-/**
- * For each missing arrival, read the child's latest session as its first
- * attempt. An unfinished child counts as aborted. Only a child that runs
- * again after a recovery decision wakes the parent on arrival.
- */
-async function recoverChildren(
-  pi: ExtensionAPI,
-  ctx: ExtensionContext,
-  slot: MutableSessionSlot,
-  session: ActivePiSession,
-  compactionMode: PiCompactionOwnership,
-  childInvocation?: PiChildInvocationFactory,
-): Promise<void> {
+/** Register missing arrivals for Join without re-executing children or waking the parent. */
+function recoverChildren(ctx: ExtensionContext, session: ActivePiSession): void {
   const births = birthsToStart(session, session.latestContext.projection);
   if (births.length === 0) return;
   const scope = childScope(ctx);
@@ -1812,15 +1801,13 @@ async function recoverChildren(
   for (const key of session.arrivalOrder) session.startedBirths.add(key);
   for (const birth of births) {
     session.children.start(birth, async () => {
-      try {
-        const latest = await latestChildSession(scope, birth);
-        const terminal = latest === null ? null : readChildState(latest.path).terminal;
-        return toArrival(birth.producer, terminal ?? {
-          outcome: "aborted", diagnostic: "the parent session restarted before this child returned; inspect existing effects before retrying",
-        });
-      } catch (cause) {
-        return toArrival(birth.producer, { outcome: "errored", diagnostic: cause instanceof Error ? cause.message : String(cause) });
-      }
+      // A recorded terminal wins. For a rejected read, SpawnChildren honors
+      // concurrent cancellation and keeps the read error as the diagnostic.
+      const latest = await latestChildSession(scope, birth);
+      const terminal = latest === null ? null : readChildState(latest.path).terminal;
+      return toArrival(birth.producer, terminal ?? {
+        outcome: "aborted", diagnostic: "the parent session restarted before this child returned; inspect existing effects before retrying",
+      });
     }, () => false);
   }
 }

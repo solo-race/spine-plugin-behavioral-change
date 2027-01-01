@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { appendFile, mkdtemp, readFile } from "node:fs/promises";
+import { appendFile, mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -1080,6 +1080,37 @@ test("after a restart a child that ended is read back without running, a running
   assert.match(byProducer["1.2"][0].diagnostic, /restarted before this child returned/);
   assert.equal(pi.sent.length, 0);
   assert.equal(headless.aborts, 0);
+});
+
+test("recovery read errors retain their diagnostic when Stop takes precedence", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "pi-spine-read-error-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const pi = mockPi();
+  const branch = recordBranch(pi);
+  const ctx = extensionContext("read-error", { sessionFile: join(dir, "parent.jsonl"), branch });
+  pi.api.exec = (_command, args) => childReply(args, "finished");
+  createPiExtension()(pi.api);
+  await pi.emit("session_start", { reason: "new" }, ctx.context);
+  await pi.emit("message_end", { message: user("request") }, ctx.context);
+  await sample(pi, ctx, [{ id: "spawn", name: "spine_spawn", input: { tasks: SPAWN_TASKS } }]);
+  await pi.emit("session_shutdown", { reason: "quit" }, ctx.context);
+
+  // The branch has births but no admitted arrivals. A file blocks the child directory.
+  const blocked = join(dir, "not-a-directory");
+  await appendFile(blocked, "");
+  for (const stopped of [false, true]) {
+    const replay = mockPi();
+    const { context } = extensionContext("read-error", { sessionFile: join(blocked, "parent.jsonl"), branch });
+    if (stopped) context.signal = AbortSignal.abort();
+    createPiExtension()(replay.api);
+    await replay.emit("session_start", { reason: "resume" }, context);
+    assert.equal(replay.sent.length, 2);
+    for (const [message] of replay.sent) {
+      assert.equal(message.details.arrival.outcome, stopped ? "aborted" : "errored");
+      assert.match(message.details.arrival.diagnostic, /ENOTDIR/);
+    }
+    await replay.emit("session_shutdown", { reason: "quit" }, context);
+  }
 });
 
 test("resume recovers only the arrivals missing from the branch before the next commit", async () => {
