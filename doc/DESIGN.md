@@ -115,21 +115,16 @@ SDK/host packages and Pi 1.1.0 rather than bundling them. See the
 It registers the four canonical tools (all but `spine_spawn` with
 `enableSpawn: false`) and the `/spine-tree` command, and
 uses `@spinejit/spine-sdk/node` for the packaged WASM runtime.
-Pi reads `packages/sdk/spine.toml` once per extension activation. The tool
-catalog and default session runtime share that configuration snapshot; tree
-navigation keeps it, while `/new` or reload activates the current disk version.
-The text is passed to WASM as `configToml`. The file owns the JIT text, node
-text, and tool descriptions that every host plugin uses.
-Editing these config fields does not require a WASM rebuild. Parameter-field
-descriptions, including the shared `close`/`next` memory guidance, come from
-`spine-core/src/tools.rs` and require rebuilding the packaged WASM. Pi's
-incremental-memory policy is expressed in the node prompt and configured
-`close`/`next` tool descriptions; the shared parameter schema is unchanged.
-Hosts that
-omit `configToml` still use the `spine-core` embedded default. Before each agent run, the extension's
-`before_agent_start` hook extends Pi's assembled system prompt through this
-configured runtime. Pi tool names are written in the toml. The extension does not
-rewrite them or insert a second copy of the prompt.
+The Pi default tool catalog and session runtime use the compiled
+`PI_SPINE_CONFIG` from `packages/plugin/src/pi/config.ts`. The source owns
+the default Pi JIT text, node text, and tool descriptions, independently of
+the shared SDK `spine.toml` used by DSH. Edit the Pi config source, rebuild
+the TypeScript plugin, and reload/restart Pi. No WASM rebuild is needed for
+prompt changes. A custom runtime factory owns its runtime config.
+The shared parameter schema comes from the packaged WASM; the Pi extension
+overrides the Spawn array count to 2–3 tasks and admission checks both count
+and process-tree capacity. `before_agent_start` extends Pi's assembled
+system prompt through the configured runtime.
 
 Branch policy groups reading, analysis, and verification for one result. Open a
 direct child when it needs independent work and can return a useful result;
@@ -255,102 +250,97 @@ Session-start and session-tree recovery is generation guarded: a stale async
 replay is disposed instead of replacing the runtime selected by the latest
 session transition, and a new tree transition clears a prior lifecycle fault.
 
-Spawn does not block the parent. `spine_spawn` is staged at `tool_call` like the
-other Spine tools and returns an acceptance at once; the children start only
-after `turn_end` commits their births, because the tool cannot wait for the
-commit of its own turn. Each child inherits the parent's sampling-start session
-prefix (`C_child = C_parent · Δ_child`), fixed at birth, by resuming a forked Pi
-session file named by its birth: the Pi entry of the sampling that bore it plus
-its birth id, since birth ids repeat across the tree branches of one session.
-It then receives an identity/peer assignment envelope. The child process loads the same discovered packages/extensions as a
-normal Pi agent, keeps the parent's active tool allowlist, and can use
-`spine_open` / `spine_close` / `spine_next` / `spine_spawn`. It has no return
-tool: as with any subagent, its last reply is what it returns. It starts in the
-node its parent spawned it in, which is the parent's: a child closes only the
-nodes it opened, so `spine_close` and `spine_next` there are refused with a
-tool error that tells it to end with its final reply. The child knows its birth
-from its session (Pi: the header's `birth`; DSH: its session id).
+### Pi Fork-Join Spawn (behavioral fork)
 
-Each child's final result returns on its own as an arrival: a custom
-`spine.arrival` message sent with `deliverAs: "steer"`, which starts a turn
-when the agent is idle. The core admits it as an external input at the cursor
-where it arrives, so it stays in context where the model first saw it and is
-kept, with user messages and the agent's replies to the user, in the memory of
-the node that closes over it. A completed arrival carries the child's
-memory; an errored or aborted one carries only a diagnostic. `spine_close` and
-`spine_next` are refused while a birth inside the node has not arrived, a child
-has not ended while its own children are running, and compaction is cancelled
-until every birth has arrived. Stop (an aborted agent run) cancels running
-children; their aborted arrivals do not wake the agent. Without a UI (print and
-JSON modes, and every child) the settled agent waits for a running child, whose
-arrival starts the next turn.
+Pi keeps the original staged tool boundary: `spine_spawn` acknowledges at
+`tool_call`; subprocesses cannot start before the sampling commits their
+births. The Pi 1.1 awaited `turn_end` boundary then joins the entire batch
+before returning to the provider loop. All terminal results are appended as
+typed `spine.arrival` custom-message boundary drafts in original input order.
+The parent resumes once, independent of the steering queue delivery mode.
+Ordinary Pi RPC remains asynchronous: status and steer requests can be
+handled while waiting; steer is queued for the parent's next request, not
+forwarded to the children. Abort cancels the running children through their
+existing process abort signals and does not request another parent sampling.
 
-A birth belongs to the session that bore it. A child, or a fork, continues a
-prefix that may hold births still unarrived; there they are inherited context
-(`◌` in the tree): the session neither runs them nor waits for them, and their
-arrivals go only to the session that bore them. An arrival already in the
-copied prefix is part of it, so the birth counts as arrived there too.
+The Pi-specific prompt derives from SpineCodex-MXC bb42f70a's original
+Spine configuration, adapting dotted tool names and the Pi close-alone
+rule. The shared SDK TOML, Rust/WASM, and DSH behavior are unchanged.
+Sequential Open/Close/Next nesting is not agent recursion.
 
-A child's result is read from its own log, live and after a restart alike, by
-one rule every host shares (`childState` in the SDK). The log is the
-conversation the child wrote after the prefix it inherited; system messages
-and compaction or branch summaries are the host's bookkeeping and not part of
-it. The rule gives how many children of its own have not arrived and, once
-none has, its end: a last reply (the core's reply: it stopped by itself, with
-text and no tool call) is its memory, a last failed model request is errored
-with its error text (Pi's `errorMessage`). Anything else, such as a reply
-followed by an arrival it has not answered, or a cut-off response, has not
-ended. In Pi the log is the child session's active branch past the prefix,
-whose entry count the session header records (`inheritedEntryCount`). A child
-that exits without an end arrives errored, saying how many of its own children
-had not arrived or that it left no final reply; a nonzero exit adds its stderr
-to any end.
+Every batch reserves all child slots atomically before staging. Defaults:
+four live/reserved agents including the root, two to three tasks per
+invocation, one level of agent descendants. The root's SDK
+`spawnLimits: { maxAgents, maxDepth }` is passed to all children via an
+inherited process-tree budget identity. A child without a reservation
+cannot obtain a fresh quota. Reservations are released on terminal process
+outcomes, including failures; orphan descendants with a live recorded
+PID remain counted, and unclaimed descendants whose ancestor disappeared
+are revoked. Admission lock contention fails closed, with sequential work
+recommended. This is a cooperative plugin limit, not an OS security sandbox
+or a machine-wide resource manager. A hard crash inside the brief filesystem
+ledger critical section can leave a stale lock; reservations then fail
+closed rather than overcommit. Process-tree budgets are not shared with
+ordinary MultiAgent tools, which remain available and independent.
 
-With a UI, a failed child enters a per-child recovery prompt: `Continue` reuses
-the same child session history, `Retry` starts a new attempt from the birth
-prefix, and `Abandon` delivers the failure. `Continue` first validates the
-existing session header, identity, and active branch through Pi's session
-loader and Spine replay preflight.
+Each child receives the parent's sampling-start session prefix and a
+differentiated task assignment at its birth. Child session paths include the
+parent session and birth sampling entry identity, not just the dotted birth
+id. The last valid reply of the child's own trajectory is its terminal
+memory; the same rule reads completed child logs after restart. A session
+with a missing terminal result is explicitly aborted/errored, never silently
+re-executed. Already persisted arrivals are deduplicated on replay, even
+when not yet joined in a subsequent sampling. Recovery uses the same
+UTF-8 memory and diagnostic bounds as live arrivals: oversized success
+becomes an explicit error, never a truncated success. Existing corrupt
+logs written by older versions are not rewritten automatically. In the TUI only, a live
+failed attempt may offer explicit Continue/Retry/Abandon inside the same
+reservation; RPC and headless recoveries never wait for an unattended dialog.
+After restart uncertain effects are reported, not relaunched automatically.
 
-On restart, Spine skips children whose arrivals are already on the active
-Pi branch, even if the next sampling has not committed them yet. For each
-missing arrival, Spine reads the child's latest saved session, if any,
-as its first attempt without rerunning the child. A child that finished
-returns its recorded result. If there is no saved session or the child
-did not finish, Spine treats it as aborted.
+Per-child start and terminal progress emits non-model-visible
+`spine.spawn.status.v1` entries as soon as the event occurs. If a status
+append fails, Spine aborts the turn, stops and waits for the children, and
+leaves their results for restart rather than appending arrivals or a fault.
+Pi 1.1 advances the leaf before writing; Spine restores the prior leaf so
+other turn entries do not refer to the missing record. A short write can
+also swallow the next extension's receipt. Before Pi commits those drafts,
+Spine appends a newline only if the same file grew at a line boundary by
+an exact byte prefix of the failed status entry. It never truncates the
+log or edits an unknown tail. If the tail cannot be isolated, Spine reports
+the error and requires reopening the session from disk: Pi's in-process
+`/reload` retains the index and may still show a lost receipt. On replay,
+before applying any compaction window, Spine rejects
+an active branch whose first entry refers to a missing parent and reports
+that ID without writing a fault to the disconnected branch.
 
-For a failed or aborted child, the UI offers `Abandon` and, if the child
-has a saved session, `Continue`. The birth prefix survives only in that
-session, so the initial recovery prompt cannot offer `Retry`. Without a UI,
-Spine abandons the failed attempt. Reading a result from disk does not wake
-the parent. A child that runs again after `Continue` wakes it on arrival.
+Pi retains the failed entry in memory, so Spine also vetoes `/tree` navigation to that entry
+before Pi can attach a summary or label. Existing child
+session records remain the result source. A fold matching failure emits the
+durable `spine.fold_degraded.v1` custom entry and the ordinary warning
+surface instead of depending only on stderr. Pi's RPC exposes custom entry
+appends and UI notifications. Consumers can recognize the diagnostic by its type; Control Plane
+009c475 does not forward Pi custom entry appends or notify events, so a
+separate Control Plane change is required to expose these remotely through
+that bridge. No Control Plane changes are part of this fork.
+Pi 1.1.0's host exec may not escalate a successfully sent SIGTERM to SIGKILL
+if the child ignores it (the host checks the signal-sent flag rather than
+actual exit). The plugin does not free a live slot or return a joined result
+before the child actually exits. This upstream host limitation is distinct
+from the immediate cancellation binding in the Pi turn boundary.
 
-An arrival is held until it is in the session. After a Stop, Pi drops queued
-steering messages, so the held arrivals that never reached the session are
-handed over again without waking the agent; each arrival enters the session
-once. The core refuses a different result for a birth that has arrived.
-
-Known limitation: Pi 1.1 gives an extension no signal when `abort()` is called
-while the settled agent, without a UI, waits for a child, so that wait ends at
-the next arrival rather than at the abort. Print and JSON modes have no abort
-command; Ctrl+C in a terminal also reaches the children, which share the
-parent's process group. Only an SDK embedding that calls `abort()` with
-`hasUI` false meets this.
-
-Three points differ from the confirmed Spawn specification and await
-confirmation. Compaction with an unarrived birth is cancelled with a notice
-rather than held in the hook; the next compaction after the children arrive
-proceeds. The `spine_spawn` receipt carries no child ids: births are numbered
-when `turn_end` commits them, and the ids appear with the birth records in the
-next context. After a parent restart an unreturned child offers `Continue` or
-`Abandon` but not `Retry`, since its birth prefix survives only in the child's
-own session.
+Compaction remains refused while births have not arrived. The immediate
+Spawn tool receipt contains no child ids because their identity is assigned
+at commit. The local native Pi engine and offline fixture prove the
+fork-join runtime contract; improvement of real model decomposition,
+sampling economy, and cross-model long-task behavior needs a live A/B
+evaluation. No provider calls were made by the tests.
 
 ## DeepSeek Harness extension
 
 The previous adapter targeted an older DSH and the blocking Spawn receipt. It is
 archived in `archive/dsh_adapter_v0_20261027/`. `packages/dsh` rewrites it
-against DSH with the arrival semantics above (`0.2.0` validates actual
+against DSH with its original asynchronous, per-arrival wake semantics (`0.2.0` validates actual
 `0.4.0-rc.1` dependencies): the
 model context is the DSH session surface, which the plugin edits into the Spine
 plan with standard surface replacements, so a session log restores without the

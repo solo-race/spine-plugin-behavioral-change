@@ -70,6 +70,34 @@ test("arrivals the core would reject are shaped into accepted ones", () => {
   assert.ok(new TextEncoder().encode(long.diagnostic).byteLength <= 4096);
 });
 
+test("summary fields retain only complete code points within the UTF-8 byte budget", () => {
+  for (const count of [4092, 4093, 4094]) {
+    const prefix = "x".repeat(count);
+    const input = prefix + "🧪more";
+    const expected = count === 4092 ? prefix + "🧪" : prefix;
+    const arrival = toArrival([0, 1], { outcome: "errored", diagnostic: input, executionRef: input });
+    assert.equal(arrival.diagnostic, expected);
+    assert.equal(arrival.execution_ref, expected);
+  }
+});
+
+test("arrivals reject whitespace-only memory and bounded prefixes including NEXT LINE", () => {
+  for (const whitespace of [" ".repeat(4096), "\u0085".repeat(2048)]) {
+    const blank = whitespace + "more";
+    assert.deepEqual(toArrival([0, 1], { outcome: "errored", diagnostic: blank, executionRef: blank }),
+      { producer: [0, 1], outcome: "errored", diagnostic: "spawn child ended without memory" });
+  }
+  assert.deepEqual(toArrival([0, 1], { outcome: "completed", memory: " \u0085\n" }),
+    { producer: [0, 1], outcome: "errored", diagnostic: "spawn child ended without memory" });
+});
+
+test("arrivals replace only unpaired surrogates, leaving valid text intact", () => {
+  const input = "\u0085🧪\ud83e!\udc12 ";
+  const expected = "\u0085🧪\ufffd!\ufffd ";
+  assert.deepEqual(toArrival([0, 1], { outcome: "completed", memory: input, diagnostic: input, executionRef: input }),
+    { producer: [0, 1], outcome: "completed", memory: expected, diagnostic: expected, execution_ref: expected });
+});
+
 test("cancellation ends as aborted unless the child had already returned", async () => {
   const controller = new AbortController();
   controller.abort();

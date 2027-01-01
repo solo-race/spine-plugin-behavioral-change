@@ -50,7 +50,7 @@ test("packed Pi manifest loads the same complete tool catalog as the local packa
   const agentDir = join(artifacts, "agent");
   await mkdir(cwd);
   await mkdir(agentDir);
-  const configToml = loadSpineConfigToml();
+  const { PI_SPINE_CONFIG: configToml } = await import("../dist/pi/config.js");
   const runtime = createNodeSpineRuntime({ thread: "package-entry-test", features: ["jit", "spawn"], configToml });
   try {
     const expected = runtime.toolCatalog().map(({ id, description, parameters }) => ({
@@ -62,6 +62,7 @@ test("packed Pi manifest loads the same complete tool catalog as the local packa
       assert.equal(loaded.extensions.length, manifest.pi.extensions.length);
       const definitions = loaded.extensions.flatMap((extension) => [...extension.tools.values()]
         .map(({ definition: { name, description, parameters } }) => ({ name, description, parameters })));
+      expected.find(t=>t.name==="spine_spawn").parameters.properties.tasks.maxItems = 3;
       // TypeBox's private symbols are not part of the model-facing JSON schema.
       assert.deepEqual(JSON.parse(JSON.stringify(definitions)), expected);
     }

@@ -22,6 +22,28 @@ Run `/spine-tree` to browse it, or `/spine-tree 1.2` to open node 1.2's memory.
 
 Browsing does not switch the session, move the agent or send a message.
 
+## Pi-specific behavioral fork
+
+Spawn now joins the batch at the Pi 1.1 turn boundary. The parent cannot
+sample while its children execute; RPC status and steer remain available
+(steering is delivered to the parent on its next request). Child results
+return together, in assignment order. The default quota is four agents
+including the root, two to three children per call, and depth one. To
+configure the shared tree budget, use a wrapper extension:
+
+```ts
+import { createPiExtension } from "@spinejit/pi-spinejit/pi/extension";
+export default createPiExtension({ spawnLimits: { maxAgents: 6, maxDepth: 2 } });
+```
+
+This quota covers only Spine Spawn descendants; ordinary multiagent plugins
+remain independent. DSH retains its original behavior. Abrupt restart recovers
+completed child records and reports uncertain work without automatically
+repeating it. If Pi's active branch is missing a parent entry, Spine stops
+before the first model request and reports the missing ID rather than
+continuing with only the tail of the conversation. RPC callers can observe `spine.spawn.status.v1` and
+`spine.fold_degraded.v1` custom session entries.
+
 ## Turning Spawn off
 
 `enableSpawn: false` leaves Spine serial: `spine_spawn` is not registered or
@@ -71,27 +93,20 @@ the same.
 
 ## Spine plugin prompt configuration
 
-Pi loads its prompt configuration from `spine.toml` in `@spinejit/spine-sdk`,
-the SpineConfig every host plugin shares. This file
-overrides the embedded `spine-core` prompt defaults, so updating the shared WASM
-artifact alone does not update Pi's configured wording.
+The default Pi entry point loads `PI_SPINE_CONFIG` from
+`packages/plugin/src/pi/config.ts` (packaged as `dist/pi/config.js`). It is
+passed to WASM as `configToml`, overriding the embedded defaults. The shared
+SDK `spine.toml` remains unchanged for DSH and other hosts. Edit the Pi-specific
+source, rebuild `@spinejit/pi-spinejit`, and reload or restart Pi to use the
+new configuration. A custom runtime factory remains responsible for its own
+configuration.
 
-Each extension activation reads one configuration snapshot for its tool catalog
-and default runtime. Tree navigation reuses it; `/new` and reload read the file
-again. A custom runtime factory remains responsible for its own configuration.
-
-The default node body is empty. Each `<spine_node>` (an opened node's in the
-result of the call that opened it, a folded node's projected) still includes
-its identity, summary, and stable status; the global JIT prompt explains those
-boundaries once. An explicit nonempty `prompt.node` remains supported. Tool
-descriptions retain the operation and returned-memory guidance.
-
-Pi and SpineCodex now use the v6 recursive-call policy: each branch owns an
-outcome, Close returns one level, and new work begins under its direct owner.
-The global policy and Open/Close/Next descriptions are synchronized, with host
-tool names adapted. Node bodies remain empty; Spawn and parameter schemas are
-unchanged. The v6 Pi training and unseen-task PoC passed the exercised ownership
-and return cases; repeated memory and broader lifecycle coverage remain limits.
+The tool catalog and default session runtime use the same PI Spine config.
+The default node body is nonempty, with direct semantic ownership and
+incremental-memory guidance. Open/Next tool results carry it. The local Spawn
+tool schema limits a batch to 2–3 tasks, and admission enforces that count as
+well as shared live-agent capacity and configured depth. Other shared parameter
+fields are unchanged and come from the packaged WASM.
 
 ## Pi SDK installation and updates
 

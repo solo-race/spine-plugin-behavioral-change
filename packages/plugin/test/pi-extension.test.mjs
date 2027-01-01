@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { appendFile, mkdtemp, readFile } from "node:fs/promises";
+import { appendFile, mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -12,8 +12,10 @@ import extension, {
   SPINE_CANONICAL_PLUGIN_MANIFEST,
 } from "../dist/pi/extension.js";
 import { createNodeSpineRuntime } from "@spinejit/spine-sdk/node";
+import { LivePiBranch } from "../dist/pi/branch.js";
 import { resolvePiInvocation } from "../dist/pi/invocation.js";
-import { loadSpineConfigToml } from "@spinejit/spine-sdk/host";
+import { PI_SPINE_CONFIG } from "../dist/pi/config.js";
+import { PiSpawnBudget } from "../dist/pi/spawn-budget.js";
 import { SPINE_TREE_VIEW_REQUEST } from "../dist/pi/tree-view-contract.js";
 
 function requestContext(pi, ctx) {
@@ -21,23 +23,19 @@ function requestContext(pi, ctx) {
   return pi.emit("context", { type: "context", messages: structuredClone(messages) }, ctx);
 }
 
-function mockPi() {
+function mockPi(childBudgetFlag) {
   const handlers = new Map();
   const tools = new Map();
   const commands = new Map();
   const entries = [];
   const sent = [];
   const eventListeners = new Map();
-  let childFlag = false;
   return {
     handlers,
     tools,
     commands,
     entries,
     sent,
-    setChildFlag(value) {
-      childFlag = value;
-    },
     api: {
       events: {
         on(name, listener) {
@@ -52,7 +50,8 @@ function mockPi() {
       },
       registerFlag() {},
       getFlag(name) {
-        return name === "spine-child" && childFlag;
+        if (name === "spine-budget") return childBudgetFlag?.slice("--spine-budget=".length);
+        return name === "spine-child" && childBudgetFlag !== undefined;
       },
       registerTool(tool) {
         tools.set(tool.name, tool);
@@ -97,6 +96,11 @@ function mockPi() {
       let result;
       for (const handler of handlers.get(name) ?? []) {
         result = await handler(event, ctx);
+      }
+      if (name === "turn_end" && result?.entries) {
+        for (const { type, ...entry } of result.entries) {
+          if (type === "custom_message") sent.push([{ role: "custom", timestamp: Date.now(), ...entry }, { deliverAs: "boundary", triggerTurn: result.continue }]);
+        }
       }
       return result;
     },
@@ -283,6 +287,44 @@ test("Pi isolates the next request from edits to returned messages and the obser
   assert.equal(ctx.aborts, 0);
 });
 
+test("branch replay checks ancestry before compaction and never projects a detached tail", () => {
+  const manager = SessionManager.inMemory();
+  assert.deepEqual(LivePiBranch.open(manager, "host").live.read().entries, []);
+  const root = manager.appendMessage(user("summarized"));
+  const kept = manager.appendMessage(user("kept"));
+  manager.appendCompaction("checkpoint", kept, 500);
+  const { live } = LivePiBranch.open(manager, "host");
+  assert.equal(live.read().entries[0].parentId, root);
+
+  // A later checkpoint forces a replan. The projection fallback must not
+  // hide a missing parent in the summarized history.
+  manager.getEntry(root).parentId = "lost-parent";
+  manager.appendCompaction("later", kept, 600);
+  assert.throws(() => live.forProjection(), /Pi session branch is missing parent lost-parent/);
+  assert.throws(() => LivePiBranch.open(manager, "spine"), /Pi session branch is missing parent lost-parent/);
+});
+
+test("a missing Pi parent aborts before replay without appending a fault to the broken branch", async t => {
+  const manager = SessionManager.inMemory();
+  const id = manager.appendMessage(user("detached"));
+  manager.getEntry(id).parentId = "missing-id";
+  const pi = mockPi();
+  const ctx = extensionContext();
+  ctx.context.sessionManager = manager;
+  const stderr = t.mock.method(console, "error", () => {});
+  createPiExtension()(pi.api);
+  t.after(() => pi.emit("session_shutdown", { type: "session_shutdown" }, ctx.context));
+
+  await pi.emit("session_start", { type: "session_start", reason: "resume" }, ctx.context);
+  assert.equal(ctx.aborts, 1);
+  assert.deepEqual(await requestContext(pi, ctx.context), { messages: [] });
+  assert.equal(ctx.aborts, 2);
+  const message = "Pi session branch is missing parent missing-id";
+  assert.deepEqual(ctx.notifications, [[message, "error"]]);
+  assert.deepEqual(stderr.mock.calls.map(call => call.arguments), [[message]]);
+  assert.deepEqual(pi.entries, []);
+});
+
 test("ordinary sampling sees kept edits and silent messages without rereading summarized history", async (t) => {
   const manager = SessionManager.inMemory();
   manager.appendMessage(user("summarized"));
@@ -440,7 +482,7 @@ test("before_agent_start composes the configured prompt and registers its tool c
   const expectedRuntime = createNodeSpineRuntime({
     thread: "pi-session",
     features: ["jit", "spawn"],
-    configToml: loadSpineConfigToml(),
+    configToml: PI_SPINE_CONFIG,
   });
   try {
     assert.equal(
@@ -456,7 +498,7 @@ test("before_agent_start composes the configured prompt and registers its tool c
       expectedRuntime.toolCatalog().map(({ id, description, parameters }) => ({
         name: `spine_${id}`,
         description,
-        parameters,
+        parameters: id === "spawn" ? { ...parameters, properties: { ...parameters.properties, tasks: { ...parameters.properties.tasks, maxItems: 3 } } } : parameters,
       })),
     );
   } finally {
@@ -486,7 +528,7 @@ test("before_agent_start extends a prompt an earlier extension already replaced"
   const expectedRuntime = createNodeSpineRuntime({
     thread: "pi-session",
     features: ["jit", "spawn"],
-    configToml: loadSpineConfigToml(),
+    configToml: PI_SPINE_CONFIG,
   });
   try {
     assert.equal(
@@ -501,9 +543,11 @@ test("before_agent_start extends a prompt an earlier extension already replaced"
   }
 });
 
-test("child mode installs Spine lifecycle so descendant open/close/next can run", async () => {
-  const pi = mockPi();
-  pi.setChildFlag(true);
+test("child mode installs Spine lifecycle so descendant open/close/next can run", async t => {
+  const budget = PiSpawnBudget.root();
+  const slots = budget.reserve(2);
+  t.after(async () => { await budget.release(slots); await budget.closeRoot(); });
+  const pi = mockPi(budget.childFlag(slots[0]));
   createPiExtension()(pi.api);
   const ctx = extensionContext();
   await pi.emit("session_start", { type: "session_start", reason: "new" }, ctx.context);
@@ -940,7 +984,53 @@ function contents(messages) {
 
 const SPAWN_TASKS = [{ summary: "alpha", prompt: "do alpha work" }, { summary: "beta", prompt: "do beta work" }];
 
-test("Spawn returns at once; children start after the commit and each arrives on its own", async () => {
+test("tree navigation cannot reactivate an unpersisted Spawn status, even after reload", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "pi-spine-status-tree-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const manager = SessionManager.create(dir, dir);
+  const ctx = extensionContext();
+  ctx.context.sessionManager = manager;
+  const pi = mockPi();
+  pi.api.appendEntry = (type, data) => manager.appendCustomEntry(type, data);
+  const emit = pi.emit.bind(pi);
+  pi.emit = async (name, event, context) => {
+    const result = await emit(name, event, context);
+    if (name === "message_end") manager.appendMessage(result?.message ?? event.message);
+    return result;
+  };
+  const persist = manager._persist.bind(manager);
+  t.mock.method(manager, "_persist", entry => {
+    if (entry.customType === "spine.spawn.status.v1" && entry.data.producer.join(".") === "1.2") {
+      throw new Error("second status write failed");
+    }
+    persist(entry);
+  });
+  createPiExtension()(pi.api);
+  await pi.emit("session_start", { type: "session_start", reason: "new" }, ctx.context);
+  await pi.emit("message_end", { type: "message_end", message: user("request") }, ctx.context);
+  await sample(pi, ctx, [{ id: "spawn", name: "spine_spawn", input: { tasks: SPAWN_TASKS } }]);
+  assert.equal(ctx.aborts, 1);
+  const [valid, failed] = manager.getEntries().filter(e => e.customType === "spine.spawn.status.v1");
+  assert.equal(manager.getLeafId(), valid.id);
+  assert.equal(manager.getEntry(failed.id), failed);
+  const receipt = manager.appendCustomEntry("another-extension", {});
+  const durable = SessionManager.open(manager.getSessionFile());
+  assert.equal(durable.getEntry(receipt).parentId, valid.id);
+  assert.equal(durable.getEntry(failed.id), undefined);
+  const before = (host, targetId) => host.emit("session_before_tree", {
+    type: "session_before_tree", preparation: { targetId, userWantsSummary: true, label: "here" },
+  }, ctx.context);
+  assert.deepEqual(await before(pi, failed.id), { cancel: true });
+  assert.equal(await before(pi, valid.id), undefined);
+  await pi.emit("session_shutdown", { type: "session_shutdown", reason: "reload" }, ctx.context);
+  const reloaded = mockPi();
+  createPiExtension()(reloaded.api);
+  await reloaded.emit("session_start", { type: "session_start", reason: "reload" }, ctx.context);
+  assert.deepEqual(await before(reloaded, failed.id), { cancel: true });
+  await reloaded.emit("session_shutdown", { type: "session_shutdown" }, ctx.context);
+});
+
+test("Spawn acknowledges at once; children start after commit and return an ordered boundary", async () => {
   const dir = await mkdtemp(join(tmpdir(), "pi-spine-spawn-live-"));
   const pi = mockPi();
   const branch = recordBranch(pi);
@@ -999,8 +1089,8 @@ test("Spawn returns at once; children start after the commit and each arrives on
     ["1.1.2", "completed", "beta memory"],
   ]);
   assert.deepEqual(pi.sent.map(([, options]) => options), [
-    { deliverAs: "steer", triggerTurn: true },
-    { deliverAs: "steer", triggerTurn: true },
+    { deliverAs: "boundary", triggerTurn: true },
+    { deliverAs: "boundary", triggerTurn: true },
   ]);
 
   // Close waits for every birth in its scope.
@@ -1051,13 +1141,14 @@ test("after a restart a child that ended is read back without running, a running
   createPiExtension()(pi.api);
   await pi.emit("session_start", { type: "session_start", reason: "new" }, ctx.context);
   await pi.emit("message_end", { type: "message_end", message: user("request") }, ctx.context);
-  await sample(pi, ctx, [{ id: "spawn-1", name: "spine_spawn", input: { tasks: SPAWN_TASKS } }]);
+  const inFlight = sample(pi, ctx, [{ id: "spawn-1", name: "spine_spawn", input: { tasks: SPAWN_TASKS } }]);
   await until(() => started === 2);
   // The parent dies before either arrival is admitted; alpha had written its final reply.
   const origin = branch.find((entry) => entry.message?.content?.[0]?.id === "spawn-1").id;
   await appendChildEntries(join(dir, "spine-spawn", "pi-restart", `${origin}.1.1.jsonl`), [assistant([{ type: "text", text: "alpha memory" }], "stop")]);
   await pi.emit("session_shutdown", { type: "session_shutdown", reason: "quit" }, ctx.context);
   release({ stdout: "", stderr: "", code: 0, killed: false });
+  await inFlight;
 
   const restarted = mockPi();
   restarted.api.exec = async () => {
@@ -1074,6 +1165,37 @@ test("after a restart a child that ended is read back without running, a running
   assert.match(byProducer["1.2"][0].diagnostic, /restarted before this child returned/);
   assert.equal(pi.sent.length, 0);
   assert.equal(headless.aborts, 0);
+});
+
+test("recovery read errors retain their diagnostic when Stop takes precedence", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "pi-spine-read-error-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const pi = mockPi();
+  const branch = recordBranch(pi);
+  const ctx = extensionContext("read-error", { sessionFile: join(dir, "parent.jsonl"), branch });
+  pi.api.exec = (_command, args) => childReply(args, "finished");
+  createPiExtension()(pi.api);
+  await pi.emit("session_start", { reason: "new" }, ctx.context);
+  await pi.emit("message_end", { message: user("request") }, ctx.context);
+  await sample(pi, ctx, [{ id: "spawn", name: "spine_spawn", input: { tasks: SPAWN_TASKS } }]);
+  await pi.emit("session_shutdown", { reason: "quit" }, ctx.context);
+
+  // The branch has births but no admitted arrivals. A file blocks the child directory.
+  const blocked = join(dir, "not-a-directory");
+  await appendFile(blocked, "");
+  for (const stopped of [false, true]) {
+    const replay = mockPi();
+    const { context } = extensionContext("read-error", { sessionFile: join(blocked, "parent.jsonl"), branch });
+    if (stopped) context.signal = AbortSignal.abort();
+    createPiExtension()(replay.api);
+    await replay.emit("session_start", { reason: "resume" }, context);
+    assert.equal(replay.sent.length, 2);
+    for (const [message] of replay.sent) {
+      assert.equal(message.details.arrival.outcome, stopped ? "aborted" : "errored");
+      assert.match(message.details.arrival.diagnostic, /ENOTDIR/);
+    }
+    await replay.emit("session_shutdown", { reason: "quit" }, context);
+  }
 });
 
 test("resume recovers only the arrivals missing from the branch before the next commit", async () => {
@@ -1160,7 +1282,7 @@ test("enableSpawn: false keeps serial work, refuses Spawn and still opens a tree
   const serial = await open({ enableSpawn: false }, "resume");
   assert.deepEqual([...serial.pi.tools.keys()].sort(), ["spine_close", "spine_next", "spine_open"]);
   assert.doesNotMatch(serial.prompt, /spawn/i);
-  assert.equal(serial.prompt, first.prompt.replace("use spine_spawn when enabled; otherwise process", "process"));
+  assert.equal(serial.prompt, first.prompt.replace("**USE** `spine_spawn` when enabled; otherwise **PROCESS THEM SEQUENTIALLY**", "**PROCESS THEM SEQUENTIALLY**"));
   await deliver(serial);
   assert.deepEqual(serial.pi.sent.map(([message]) => message.details.arrival.outcome).sort(), ["aborted", "completed"]);
   const refused = await sample(serial.pi, serial.ctx, [spawn("spawn-2")]);
@@ -1183,7 +1305,7 @@ test("enableSpawn: false keeps serial work, refuses Spawn and still opens a tree
   await quit(again);
 });
 
-test("after a restart a child continued from the dialog runs again and its arrival wakes the parent", async () => {
+test("after restart uncertain child effects are reported without automatic retries", async () => {
   const dir = await mkdtemp(join(tmpdir(), "pi-spine-spawn-continue-"));
   const sessionFile = join(dir, "parent.jsonl");
   const pi = mockPi();
@@ -1199,12 +1321,13 @@ test("after a restart a child continued from the dialog runs again and its arriv
   createPiExtension()(pi.api);
   await pi.emit("session_start", { type: "session_start", reason: "new" }, ctx.context);
   await pi.emit("message_end", { type: "message_end", message: user("request") }, ctx.context);
-  await sample(pi, ctx, [{ id: "spawn-1", name: "spine_spawn", input: { tasks: SPAWN_TASKS } }]);
+  const inFlight = sample(pi, ctx, [{ id: "spawn-1", name: "spine_spawn", input: { tasks: SPAWN_TASKS } }]);
   await until(() => started === 2);
   const origin = branch.find((entry) => entry.message?.content?.[0]?.id === "spawn-1").id;
   await appendChildEntries(join(dir, "spine-spawn", "pi-continue", `${origin}.1.1.jsonl`), [assistant([{ type: "text", text: "alpha memory" }], "stop")]);
   await pi.emit("session_shutdown", { type: "session_shutdown", reason: "quit" }, ctx.context);
   release({ stdout: "", stderr: "", code: 0, killed: false });
+  await inFlight;
 
   const restarted = mockPi();
   let reran = 0;
@@ -1229,11 +1352,10 @@ test("after a restart a child continued from the dialog runs again and its arriv
   // Read back from its record: no run, no wake.
   assert.deepEqual(byProducer["1.1"], [{ producer: [1, 1], outcome: "completed", memory: "alpha memory" }, { deliverAs: "steer", triggerTurn: false }]);
   // Continued: it ran again, and its arrival starts the parent's next turn.
-  assert.equal(asked.length, 1);
-  assert.equal(reran, 1);
-  assert.equal(byProducer["1.2"][0].outcome, "completed");
-  assert.equal(byProducer["1.2"][0].memory, "beta memory");
-  assert.deepEqual(byProducer["1.2"][1], { deliverAs: "steer", triggerTurn: true });
+  assert.equal(asked.length, 0);
+  assert.equal(reran, 0);
+  assert.equal(byProducer["1.2"][0].outcome, "aborted");
+  assert.deepEqual(byProducer["1.2"][1], { deliverAs: "steer", triggerTurn: false });
 });
 
 test("Stop cancels running children; their aborted arrivals do not wake the agent", async () => {
@@ -1249,13 +1371,17 @@ test("Stop cancels running children; their aborted arrivals do not wake the agen
   createPiExtension()(pi.api);
   await pi.emit("session_start", { type: "session_start", reason: "new" }, ctx.context);
   await pi.emit("message_end", { type: "message_end", message: user("request") }, ctx.context);
-  await sample(pi, ctx, [{ id: "spawn-1", name: "spine_spawn", input: { tasks: SPAWN_TASKS } }]);
+  const controller = new AbortController();
+  ctx.context.signal = controller.signal;
+  const inFlight = sample(pi, ctx, [{ id: "spawn-1", name: "spine_spawn", input: { tasks: SPAWN_TASKS } }]);
+  await until(() => branch.some(entry => entry.customType === "spine.archive.v1"));
   assert.equal(pi.sent.length, 0);
-  await pi.emit("agent_settled", { type: "agent_settled", aborted: true }, ctx.context);
+  controller.abort();
+  await inFlight;
   await until(() => pi.sent.length === 2);
   for (const [message, options] of pi.sent) {
     assert.equal(message.details.arrival.outcome, "aborted");
-    assert.deepEqual(options, { deliverAs: "steer", triggerTurn: false });
+    assert.deepEqual(options, { deliverAs: "boundary", triggerTurn: false });
   }
 });
 
@@ -1278,9 +1404,11 @@ for (const beside of ["alone", "beside a refused call"]) test(`a rewritten Spawn
   await pi.emit("session_start", { type: "session_start", reason: "new" }, ctx.context);
   await pi.emit("message_end", { type: "message_end", message: user("request") }, ctx.context);
   const refused = beside === "alone" ? [] : [{ id: "refused", name: "spine_close", input: { memory: "WRONG" } }];
-  const { admissions } = await sample(pi, ctx, [...refused, { id: "spawn-1", name: "spine_spawn", input: { tasks: SPAWN_TASKS } }]);
-  assert.deepEqual(admissions.map((admission) => admission?.block === true), [...refused.map(() => true), false]);
+  const inFlight = sample(pi, ctx, [...refused, { id: "spawn-1", name: "spine_spawn", input: { tasks: SPAWN_TASKS } }]);
   await until(() => children.length === 2);
+  await Promise.all(children.map((child,index) => child.reply(`memory ${index}`)));
+  const { admissions } = await inFlight;
+  assert.deepEqual(admissions.map((admission) => admission?.block === true), [...refused.map(() => true), false]);
   let written = [];
   const births = async (how) => {
     rewrite = how;
@@ -1303,11 +1431,7 @@ for (const beside of ["alone", "beside a refused call"]) test(`a rewritten Spawn
   }
   assert.equal(ctx.aborts, 0);
   assert.deepEqual(children.map((child) => child.signal.aborted), [false, false]);
-  for (const [index, child] of children.entries()) {
-    await child.reply(`memory ${index}`);
-    await until(() => pi.sent.length === index + 1);
-    assert.deepEqual(pi.sent[index][1], { deliverAs: "steer", triggerTurn: true });
-  }
+  assert.equal(pi.sent.length, 2);
 });
 
 test("the same birth id on two Pi tree branches names two children", async () => {
@@ -1366,16 +1490,11 @@ test("a spawned child inherits its parent's unarrived births as context, not as 
   createPiExtension()(parent.api);
   await parent.emit("session_start", { type: "session_start", reason: "new" }, parentCtx.context);
   await parent.emit("message_end", { type: "message_end", message: user("request") }, parentCtx.context);
-  await sample(parent, parentCtx, [{ id: "spawn-1", name: "spine_spawn", input: { tasks: SPAWN_TASKS } }]);
+  const inFlight = sample(parent, parentCtx, [{ id: "spawn-1", name: "spine_spawn", input: { tasks: SPAWN_TASKS } }]);
   await until(() => runs.length === 2);
-  // A second Spawn while the first two children run: its children see 1.1 and 1.2 unarrived.
-  await sample(parent, parentCtx, [{ id: "spawn-2", name: "spine_spawn", input: { tasks: SPAWN_TASKS } }]);
-  await until(() => runs.length === 4);
-
-  const childPath = runs[2].args[runs[2].args.indexOf("--session") + 1];
+  const childPath = runs[0].args[runs[0].args.indexOf("--session") + 1];
   const entries = (await readFile(childPath, "utf8")).trim().split("\n").map((line) => JSON.parse(line));
-  const child = mockPi();
-  child.setChildFlag(true);
+  const child = mockPi(runs[0].args.find(arg => arg.startsWith("--spine-budget=")));
   child.api.exec = async () => {
     throw new Error("a child must not run its parent's children");
   };
@@ -1394,6 +1513,7 @@ test("a spawned child inherits its parent's unarrived births as context, not as 
   await child.emit("session_shutdown", { type: "session_shutdown", reason: "quit" }, childCtx.context);
   await parent.emit("session_shutdown", { type: "session_shutdown", reason: "quit" }, parentCtx.context);
   for (const run of runs) run.resolve({ stdout: "", stderr: "stopped", code: 143, killed: true });
+  await inFlight;
 });
 
 test("a child's end comes from its session; Pi's exit status only adds a diagnostic", async () => {
@@ -1447,7 +1567,7 @@ test("after a Stop only the arrivals Pi dropped are handed over again", async ()
   assert.equal(pi.sent.length, 3);
 });
 
-test("without a UI the settled agent waits for a running child, whose arrival starts the next turn", async () => {
+test("without a UI the turn boundary waits for all children, with no partial continuation", async () => {
   const pi = mockPi();
   const branch = recordBranch(pi);
   const ctx = extensionContext("pi-print", { sessionFile: join(await mkdtemp(join(tmpdir(), "pi-spine-print-")), "parent.jsonl"), branch });
@@ -1457,16 +1577,21 @@ test("without a UI the settled agent waits for a running child, whose arrival st
   createPiExtension()(pi.api);
   await pi.emit("session_start", { type: "session_start", reason: "new" }, ctx.context);
   await pi.emit("message_end", { type: "message_end", message: user("request") }, ctx.context);
-  await sample(pi, ctx, [{ id: "spawn-1", name: "spine_spawn", input: { tasks: SPAWN_TASKS } }]);
-  await until(() => gates.length === 2);
   let settled = false;
-  const waiting = pi.emit("agent_settled", { type: "agent_settled", aborted: false }, ctx.context).then(() => { settled = true; });
+  const waiting = sample(pi, ctx, [{ id: "spawn-1", name: "spine_spawn", input: { tasks: SPAWN_TASKS } }]).then(() => { settled = true; });
+  await until(() => gates.length === 2);
   await new Promise((resolve) => setTimeout(resolve, 20));
   assert.equal(settled, false);
-  gates[0].resolve(await childReply(gates[0].args, "first memory"));
+  const first = gates.find(g => g.args.at(-1).includes("You are: alpha"));
+  const second = gates.find(g => g.args.at(-1).includes("You are: beta"));
+  second.resolve(await childReply(second.args, "second memory"));
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(settled, false);
+  assert.equal(pi.sent.length, 0);
+  first.resolve(await childReply(first.args, "first memory"));
   await waiting;
-  assert.equal(pi.sent.length, 1);
-  assert.deepEqual(pi.sent[0][1], { deliverAs: "steer", triggerTurn: true });
+  assert.equal(pi.sent.length, 2);
+  assert.deepEqual(pi.sent.map(([m]) => m.details.arrival.memory), ["first memory", "second memory"]);
 });
 
 test("a child that cannot start arrives as errored without faulting the parent; compaction waits for it", async () => {
@@ -1502,7 +1627,9 @@ test("Open and Next results carry the node they open, numbered as the core numbe
   createPiExtension()(pi.api);
   await pi.emit("session_start", { type: "session_start", reason: "new" }, ctx.context);
   await pi.emit("message_end", { type: "message_end", message: user("request") }, ctx.context);
-  const descriptor = (id, summary, status = "opened") => `<spine_node id="${id}" summary="${summary}" status="${status}">\n</spine_node>`;
+  const runtime = createNodeSpineRuntime({thread: "test-node-prompt", features: ["jit", "spawn"],configToml: PI_SPINE_CONFIG});
+  const prompt = runtime.nodePrompt(); runtime.dispose();
+  const descriptor = (id, summary, status = "opened") => `<spine_node id="${id}" summary="${summary}" status="${status}">\n${status === "opened" ? prompt + "\n" : ""}</spine_node>`;
   const steps = [
     [{ id: "open-a", name: "spine_open", input: { goal: "A" } }],
     [{ id: "spawn-1", name: "spine_spawn", input: { tasks: SPAWN_TASKS } }],
@@ -1714,7 +1841,7 @@ test("WASM-backed extension completes one Pi Open sampling transaction", async (
   );
   assert.equal(openResult.details.staged, true);
   // The result carries the opened node's descriptor: the core numbers it 1.1 at the commit.
-  assert.equal(openResult.content[0].text, 'The node is open.\n\n<spine_node id="1.1" summary="inspect" status="opened">\n</spine_node>');
+  assert.match(openResult.content[0].text, /<spine_node id="1.1" summary="inspect" status="opened">\nYou have just entered this Spine branch/);
   await pi.emit(
     "tool_result",
     {
@@ -2951,4 +3078,131 @@ test("after a compaction the tree widget says the earlier branches were compacte
   ]);
   assert.equal(ctx.aborts, 0);
   await pi.emit("session_shutdown", { type: "session_shutdown", reason: "quit" }, ctx.context);
+});
+
+for (const [label, memory, diagnostic] of [
+  ["ASCII exact", "a".repeat(32768), "d".repeat(4096)],
+  ["ASCII over", "a".repeat(32769), "d".repeat(4097)],
+  ["UTF-8 exact", "界".repeat(10922) + "ab", "界".repeat(1365) + "a"],
+  ["UTF-8 over", "界".repeat(10923), "界".repeat(1366)],
+]) test(`recover child results through canonical byte limits twice: ${label}`, async () => {
+  const dir = await mkdtemp(join(tmpdir(), "spine-recover-limits-"));
+  const sessionFile = join(dir, "parent.jsonl");
+  const id = "pi-limit-restart";
+  const original = mockPi();
+  const branch = recordBranch(original);
+  const first = extensionContext(id, { sessionFile, branch });
+  const children = [];
+  original.api.exec = (_cmd, args) => new Promise(resolve => children.push({args, resolve}));
+  createPiExtension()(original.api);
+  await original.emit("session_start", { reason: "new" }, first.context);
+  await original.emit("message_end", { message: user("request") }, first.context);
+  const inFlight = sample(original, first, [{ id: "spawn-1", name: "spine_spawn", input: {tasks: SPAWN_TASKS} }]);
+  await until(() => children.length === 2);
+  const alpha = children.find(c => c.args.at(-1).includes("You are: alpha"));
+  const beta = children.find(c => c.args.at(-1).includes("You are: beta"));
+  await appendChildEntries(alpha.args[alpha.args.indexOf("--session") + 1], [assistant([{type:"text", text:memory}])]);
+  await appendChildEntries(beta.args[beta.args.indexOf("--session") + 1], [{...assistant([], "error"), errorMessage: diagnostic}]);
+  await original.emit("session_shutdown", {reason:"quit"}, first.context);
+  children.forEach(c => c.resolve({stdout:"", stderr:"", code:0, killed:false}));
+  await inFlight;
+
+  let saved = branch;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const replay = mockPi();
+    const activeBranch = recordBranch(replay);
+    activeBranch.push(...structuredClone(saved));
+    const context = extensionContext(id, {sessionFile, branch:activeBranch});
+    context.context.hasUI = false;
+    replay.api.exec = () => assert.fail("recovery must not execute child again");
+    createPiExtension()(replay.api);
+    await replay.emit("session_start", {reason:"resume"}, context.context);
+    if (attempt === 0) {
+      assert.equal(replay.sent.length, 2);
+      const arrivals = replay.sent.map(([m]) => m.details.arrival);
+      const alphaArrival = arrivals.find(a => a.producer.join(".") === "1.1");
+      const betaArrival = arrivals.find(a => a.producer.join(".") === "1.2");
+      const bytes = Buffer.byteLength(memory);
+      if (bytes <= 32768) {
+        assert.equal(alphaArrival.outcome, "completed");
+        assert.equal(alphaArrival.memory, memory);
+      } else {
+        assert.equal(alphaArrival.outcome, "errored");
+        assert.match(alphaArrival.diagnostic, /memory exceeds 32768 bytes/);
+        assert.equal(alphaArrival.memory, undefined);
+      }
+      assert.equal(betaArrival.outcome, "errored");
+      assert.ok(Buffer.byteLength(betaArrival.diagnostic) <= 4096);
+      if (Buffer.byteLength(diagnostic) <= 4096) assert.equal(betaArrival.diagnostic, diagnostic);
+      for (const [message] of replay.sent) await replay.emit("message_end", {message}, context.context);
+    } else {
+      assert.equal(replay.sent.length, 0);
+    }
+    const result = await sample(replay, context, [], "continue");
+    assert.ok(result.context.length > 0);
+    assert.equal(context.aborts, 0);
+    assert.equal(activeBranch.filter(e => e.customType === "spine.arrival").length, 2);
+    saved = activeBranch;
+    await replay.emit("session_shutdown", {reason:"quit"}, context.context);
+  }
+});
+
+for (const scenario of ["both-fail", "second-fails-during-guidance", "stop-with-queued-dialog", "stop-during-guidance"]) test(`TUI recovery decisions are serialized: ${scenario}`, async () => {
+  const dir = await mkdtemp(join(tmpdir(), "spine-tuirecovery-"));
+  const pi = mockPi();
+  const branch = recordBranch(pi);
+  const proc = [];
+  const dialogs = [];
+  let active;
+  const show = (kind, signal) => {
+    assert.equal(active, undefined, "Pi TUI has a single selector/input slot; overlapping prompts overwrite it");
+    return new Promise(resolve => {
+      const finish = value => {
+        if (active?.finish !== finish) return;
+        active = undefined;
+        signal.removeEventListener("abort", abort);
+        resolve(value);
+      };
+      const abort = () => finish(undefined);
+      active = {kind, finish};
+      dialogs.push(kind);
+      signal.addEventListener("abort", abort, {once:true});
+      if (signal.aborted) abort();
+    });
+  };
+  const ctx = extensionContext("pi-tui-recovery", {
+    sessionFile: join(dir, "parent.jsonl"), branch,
+    select: (_title, _choices, options) => show("select", options.signal),
+    input: (_title, _placeholder, options) => show("input", options.signal),
+  });
+  const abort = new AbortController();
+  ctx.context.signal = abort.signal;
+  pi.api.exec = (_command, args) => new Promise(resolve => proc.push({args, resolve}));
+  createPiExtension()(pi.api);
+  await pi.emit("session_start", {reason:"new"}, ctx.context);
+  await pi.emit("message_end", {message:user("request")}, ctx.context);
+  const inFlight = sample(pi, ctx, [{id:"spawn-1", name:"spine_spawn", input:{tasks:SPAWN_TASKS}}]);
+  await until(() => proc.length === 2);
+  proc[0].resolve({stdout:"", stderr:"child failed", code:17});
+  await until(() => active?.kind === "select");
+  if (scenario === "second-fails-during-guidance" || scenario === "stop-during-guidance") {
+    active.finish("Continue");
+    await until(() => active?.kind === "input");
+  }
+  proc[1].resolve({stdout:"", stderr:"child failed", code:17});
+  await new Promise(resolve => setTimeout(resolve, 30));
+  if (scenario.startsWith("stop-")) abort.abort();
+  else {
+    active.finish(scenario === "second-fails-during-guidance" ? undefined : "Abandon");
+    await until(() => active?.kind === "select");
+    active.finish("Abandon");
+  }
+  await inFlight;
+  assert.equal(active, undefined);
+  assert.deepEqual(dialogs, scenario === "stop-with-queued-dialog" ? ["select"] :
+    scenario === "second-fails-during-guidance" ? ["select","input","select"] :
+    scenario === "stop-during-guidance" ? ["select","input"] : ["select","select"]);
+  assert.equal(pi.sent.length, 2);
+  assert.equal(proc.length, 2, "no automatic retry");
+  assert.equal(ctx.aborts, 0);
 });

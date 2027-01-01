@@ -10,7 +10,7 @@ export interface ParentWatchOptions {
   /** PID of the spawning parent, passed by the parent itself. */
   readonly expectedParent: number;
   readonly ppid: () => number;
-  readonly onOrphaned: () => void;
+  readonly onOrphaned: (phase: "startup" | "running") => void;
   readonly intervalMs?: number;
 }
 
@@ -21,13 +21,13 @@ export function watchParent(options: ParentWatchOptions): () => void {
   // Compare against the parent's own PID, not the first ppid read here: the
   // parent may already be gone and the child adopted before this runs.
   if (options.ppid() !== options.expectedParent) {
-    options.onOrphaned();
+    options.onOrphaned("startup");
     return () => {};
   }
   const timer = setInterval(() => {
     if (options.ppid() === options.expectedParent) return;
     clearInterval(timer);
-    options.onOrphaned();
+    options.onOrphaned("running");
   }, options.intervalMs ?? DEFAULT_INTERVAL_MS);
   timer.unref();
   return () => clearInterval(timer);
