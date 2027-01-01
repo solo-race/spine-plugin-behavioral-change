@@ -126,6 +126,41 @@ overrides the Spawn array count to 2–3 tasks and admission checks both count
 and process-tree capacity. `before_agent_start` extends Pi's assembled
 system prompt through the configured runtime.
 
+### Pi request scope and admission
+
+In SDK mode `context` still binds sources, folds the conversation and starts
+the sampling. Pi 1.1 restores its system/tool state (coalescing system history
+when the conversation changes). Only then does `context_with_system` replace
+or remove the named `spine.scope` section. It never starts a sampling or
+writes the projected messages back. The committed cursor selects a live task,
+not the last visible receipt. Its parent and the creating sampling's start
+boundary come from the projection; the corresponding source entry anchors
+the update before the entire assistant group. A call ID alone is insufficient.
+The summary is escaped label data, omitted on fallback to the leading system.
+An inherited assignment uses the child header's numeric birth, never peer or
+assignment text. Root otherwise needs only the global JIT. See the
+[Pi guide](../packages/plugin/README.md#provider-message-ordering) for forced prompts.
+
+Pi's native transcript selects the wire role. Projection errors latch a fault
+and abort: throwing alone would let Pi continue. Pi may still enter the stream
+with an aborted signal and schedule a separate cache replay. The
+`cache_warming_decision` handler stops warming a faulted SDK session; Pi gives
+later explicit overrides the last word. Healthy warming reuses a captured
+request without starting or committing another sampling.
+
+The controls are `model-only` and use Pi's sequential execution mode. The
+assistant's `message_end` supplies ordered call identities before schema
+validation. Admission checks the final saved version at this sampling's
+source boundary in case a later handler replaced it. If a response mixes
+transitions with Spawn or contains multiple Spawns, Spine rejects every
+Spawn before reservation.
+Close must stand alone. Open and Next may accompany ordinary tools. Pi skips
+`tool_call` on schema failure. After staging, a later veto skips both execution
+and `tool_result`, but still emits a result `message_end`. This is where Spine
+finishes the execution before the next candidate. Only confirmed failure
+frees the position; a successful transition wins. Pi exposes no trusted Plan
+state here. Task boundaries remain a model decision, not a tool-count rule.
+
 Branch policy groups reading, analysis, and verification for one result. Open a
 direct child when it needs independent work and can return a useful result;
 answer sections and unchanged checks do not by themselves require new branches.
@@ -138,7 +173,9 @@ branch, rather than copying child memories. Keep facts that would otherwise
 leave with the branch's raw history. Node IDs can identify visible memory but
 are not a history-retrieval API.
 
-In interactive Pi TUI mode it renders a folded SpineCodex-style pretty tree as an
+### Pi tree, materialization and recovery
+
+In interactive Pi TUI mode Spine renders a folded SpineCodex-style pretty tree as an
 `aboveEditor` widget keyed by `spine-tree`, with one blank row below the tree
 to separate it from the input border, refreshed only when the display
 signature changes. A running Spawn child shows `◐` in the tree until its result arrives.
@@ -252,9 +289,9 @@ session transition, and a new tree transition clears a prior lifecycle fault.
 
 ### Pi Fork-Join Spawn (behavioral fork)
 
-Pi keeps the original staged tool boundary: `spine_spawn` acknowledges at
-`tool_call`; subprocesses cannot start before the sampling commits their
-births. The Pi 1.1 awaited `turn_end` boundary then joins the entire batch
+Pi keeps the original staged tool boundary: `spine_spawn` stages at
+`tool_call` and acknowledges on execution; subprocesses cannot start before
+the sampling commits their births. Pi 1.1 awaits `turn_end` to join the entire batch
 before returning to the provider loop. All terminal results are appended as
 typed `spine.arrival` custom-message boundary drafts in original input order.
 The parent resumes once, independent of the steering queue delivery mode.
@@ -266,7 +303,12 @@ existing process abort signals and does not request another parent sampling.
 The Pi-specific prompt derives from SpineCodex-MXC bb42f70a's original
 Spine configuration, adapting dotted tool names and the Pi close-alone
 rule. The shared SDK TOML, Rust/WASM, and DSH behavior are unchanged.
-Sequential Open/Close/Next nesting is not agent recursion.
+Sequential Open/Close/Next nesting is not agent recursion. At the depth
+limit, children omit the Spawn declaration and advice; the budget still
+enforces the limit. Before reservation, Pi also checks uniqueness of trimmed
+peer names and excludes NUL from the child argument. The existing SDK limits
+bound the complete assignment (including identity, peer list and fixed text);
+the Pi tests exercise that argument through Node, not a Codex wire limit.
 
 Every batch reserves all child slots atomically before staging. Defaults:
 four live/reserved agents including the root, two to three tasks per
@@ -335,6 +377,33 @@ at commit. The local native Pi engine and offline fixture prove the
 fork-join runtime contract; improvement of real model decomposition,
 sampling economy, and cross-model long-task behavior needs a live A/B
 evaluation. No provider calls were made by the tests.
+
+### Phase A comparison
+
+Use the [single-extension trial](../packages/plugin/README.md#pi-sdk-installation-and-updates)
+with separate builds of `09b5fd06a745628076f3351baffd6df2ad89d52b` and this
+branch. In `pi-scope-wire.test.mjs`, the common UTF-8 prefix of successive
+JSON message/input arrays measured 3701 / 5114 / 3726 bytes for DeepSeek
+Flash and 3801 / 5076 / 3804 for Responses (`gpt-5.4-mini`): root → open,
+unchanged scope with another tool, then nested open. The first uses one
+leading system message, the second a mid-turn developer update. Ordinary
+turns preserved the entire preceding array's items; switching scope can
+invalidate earlier content. These are fixture bytes, not cache hits, token
+savings or evidence of model initiative.
+
+For a live comparison, alternate A/B across repeated independent new sessions,
+restoring the same pre-fix project snapshot for each. Hold provider, model,
+reasoning level, available tools and initial instructions fixed. Prefer the
+original unmodified Control Plane task covering P1 (resource lock and slot
+release on cancellation with a tool process still alive) and P2 (installed
+build vs running Worker heartbeat identity). Give no Spine hints.
+
+Record the first Open relative to substantive work, P1/P2 separation, delay
+from identifying each independent issue to entering its correct child,
+repeated exploration and invalid transitions. Count only nodes with independent
+deliverables. Compare total samplings including children, reasoning tokens,
+cache reads/writes, cost and verified engineering results; mark unavailable
+metrics unknown. Report the spread and any lack of improvement.
 
 ## DeepSeek Harness extension
 
