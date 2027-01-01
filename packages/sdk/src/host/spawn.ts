@@ -178,11 +178,11 @@ export function toArrival(
 }
 
 function boundedOrNull(value: string | null | undefined): string | null {
-  if (value === undefined || value === null || value.trim().length === 0) return null;
-  if (utf8ByteLength(value) <= SPINE_MAX_SUMMARY_BYTES) return value;
-  let end = Math.min(value.length, SPINE_MAX_SUMMARY_BYTES);
-  while (utf8ByteLength(value.slice(0, end)) > SPINE_MAX_SUMMARY_BYTES) end -= 1;
-  return value.slice(0, end);
+  if (!value) return null;
+  // encodeInto consumes only whole code points and reports the UTF-16 slice boundary.
+  const { read } = new TextEncoder().encodeInto(value, new Uint8Array(SPINE_MAX_SUMMARY_BYTES));
+  const prefix = value.slice(0, read);
+  return prefix.trim() ? prefix : null;
 }
 
 function utf8ByteLength(value: string): number {

@@ -351,3 +351,35 @@ test("R2: parent joins explicit admission failure without running rejected worke
   assert.equal(arrivals[1].outcome,"completed");
   assert.deepEqual(childRequests(await f.records()).map(row=>row.id),["beta"]);
 });
+
+for(const [start,expected] of [
+  [4092,["x".repeat(4092)+"🧪","x".repeat(4093)]],
+  [4094,["x".repeat(4094),"spawn child ended without memory"]],
+]) for(const interrupt of [false,true]) test(`F3: RPC diagnostic pair ${start}, interrupted=${interrupt}`,{timeout:45000},async t=>{
+  const f=await fixture(t), r=f.launch("observer-unicode-"+start,{extensions:[observer]});
+  r.send({id:"prompt",type:"prompt",message:"start"});
+  // Both child logs are durable, but the commit observer has not let Join publish.
+  await r.until(async()=> (await f.entries()).filter(e=>e.customType==="spine.spawn.status.v1"&&e.data.status==="errored").length===2);
+  assert.equal(arrivalEntries(await f.entries()).length,0);
+  const check=async count=>{
+    const rows=await f.records(), entries=await f.entries();
+    assert.equal(rows.filter(row=>request(row,"parent")).length,count);
+    assert.equal(childRequests(rows).length,2);
+    assert.deepEqual(arrivalEntries(entries).map(e=>e.details.arrival.diagnostic),expected);
+    assert.ok(!entries.some(e=>e.customType==="spine.fault.v1"));
+  };
+  if(!interrupt){
+    await writeFile(f.gate,"release");
+    await r.until(()=>r.events.some(e=>e.type==="agent_settled"));
+    await check(2);
+    return;
+  }
+  r.proc.kill("SIGKILL");await r.proc.closed;
+  for(let attempt=0;attempt<2;attempt++){
+    const resumed=f.launch("resume");
+    resumed.send({id:"prompt",type:"prompt",message:"continue"});
+    await resumed.until(()=>resumed.events.some(e=>e.type==="agent_settled"));
+    await check(attempt+2);
+    resumed.proc.kill("SIGTERM");await resumed.proc.closed;
+  }
+});

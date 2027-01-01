@@ -70,6 +70,20 @@ test("arrivals the core would reject are shaped into accepted ones", () => {
   assert.ok(new TextEncoder().encode(long.diagnostic).byteLength <= 4096);
 });
 
+test("summary fields retain only complete code points within the UTF-8 byte budget", () => {
+  for (const count of [4092, 4093, 4094]) {
+    const prefix = "x".repeat(count);
+    const input = prefix + "🧪more";
+    const expected = count === 4092 ? prefix + "🧪" : prefix;
+    const arrival = toArrival([0, 1], { outcome: "errored", diagnostic: input, executionRef: input });
+    assert.equal(arrival.diagnostic, expected);
+    assert.equal(arrival.execution_ref, expected);
+  }
+  const blank = " ".repeat(4096) + "more";
+  assert.deepEqual(toArrival([0, 1], { outcome: "errored", diagnostic: blank, executionRef: blank }),
+    { producer: [0, 1], outcome: "errored", diagnostic: "spawn child ended without memory" });
+});
+
 test("cancellation ends as aborted unless the child had already returned", async () => {
   const controller = new AbortController();
   controller.abort();

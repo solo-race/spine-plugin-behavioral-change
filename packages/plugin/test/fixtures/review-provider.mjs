@@ -20,6 +20,11 @@ export default function(pi) {
         JSON.stringify({id,point,requests,pid:process.pid,budget,transcript})+"\n");
       log("request");
       void (async () => {
+        if (child && scenario.startsWith("observer-unicode-")) {
+          const n = Number(scenario.split("-").at(-1)) + (id === "alpha" ? 0 : 1);
+          // The fixture's error handler passes String(error) to Pi verbatim.
+          throw n === 4095 ? " ".repeat(4096) + "more" : "x".repeat(n) + "🧪more";
+        }
         if (child && scenario === "cleanup") {
           // The test installs the stale lock only after both children have
           // claimed their slots. Neither child may finish before that point.
