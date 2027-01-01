@@ -552,7 +552,10 @@ test("the request scope follows the committed source, not user tags, results or 
   const redacted = await project(pi, ctx, edited);
   assert.match(scopes(redacted)[0], /id="1\.1\.1"/);
   assert.doesNotMatch(scopes(redacted)[0], /replacement|check|TOOL/);
-  assert.deepEqual(redacted.filter(m => !m.sections?.["spine.scope"]), edited);
+  const expected = structuredClone(edited);
+  expected[0].sections["spine.scope"] = scopes(redacted)[0];
+  assert.deepEqual(redacted, expected, "without the creation anchor patch only the leading section");
+  assert.deepEqual(await project(pi, ctx, redacted), redacted);
   assert.equal(ctx.aborts, 0);
 });
 
@@ -571,6 +574,9 @@ test("staging or cancelling an Open does not install a scope; root removes stale
   const head = { role: "system", content: "original", sections: { other: "unchanged" }, toolsRemoved: [{ name: "bash" }], timestamp: 1 };
   const stale = { ...head, sections: { ...head.sections, "spine.scope": "stale" } };
   assert.deepEqual(await project(pi, ctx, [stale, ...messages]), [head, ...messages]);
+  assert.deepEqual(await project(pi, ctx, [
+    { role: "system", content: "", sections: { "spine.scope": "stale" }, timestamp: 0 }, ...messages,
+  ]), [{ role: "system", content: "", timestamp: 0 }, ...messages], "keep the native leading system even when empty");
   await cancelTurn(pi, ctx);
   const retry = await requestContext(pi, ctx.context);
   assert.deepEqual(scopes(await project(pi, ctx, retry.messages)), []);

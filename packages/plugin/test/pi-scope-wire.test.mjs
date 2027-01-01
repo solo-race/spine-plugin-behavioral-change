@@ -243,3 +243,34 @@ test("Pi AgentSession: replay, navigation and a compact epoch use only the selec
     if (!goal) assert.doesNotMatch(developer, /<spine_scope /);
   }
 });
+
+test("child prefix: inherited cursor, local work and return survive both native serializers", async t => {
+  const initial = await fixture(t, reasoning);
+  const done = fauxAssistantMessage("pause");
+  await initial.run([assistant(call("parent", "spine_open", { goal: "inherited_goal" })), done]);
+  const entries = initial.snapshot();
+  // The same prefix and typed header as writeChildPrefixSession, before the
+  // spawning sampling. The RPC tests exercise the actual executor and budget.
+  Object.assign(entries[0], { birth: [1, 1, 2], inheritedEntryCount: entries.length - 1 });
+  const child = await fixture(t, reasoning, {}, entries);
+  const requests = await child.run([
+    assistant(call("inherited", "spine_close", { memory: "not my node" })),
+    assistant(call("local", "spine_open", { goal: "local_goal" })),
+    assistant(call("local-close", "spine_close", { memory: "terminal_secret" })), done,
+  ]);
+  assert.equal(requests.length, 4);
+  assert.ok(requests[1].messages.some(m => m.role === "toolResult" && m.toolCallId === "inherited" && m.isError));
+  for (const model of [flash, reasoning]) {
+    for (const [i, request] of requests.entries()) {
+      const payload = await serialize(model, request);
+      const items = payload.messages ?? payload.input;
+      checkPairs(items);
+      const instructions = items.filter(m => m.role === (model === flash ? "system" : "developer"))
+        .map(m => m.content).join("\n");
+      assert.equal(instructions.match(/<spine_scope /g)?.length, 1);
+      assert.doesNotMatch(instructions, /inherited_goal|not my node|terminal_secret|edited-user/);
+      if (i === 2) assert.match(instructions, /<spine_scope id="1\.1\.1"[^>]+local_goal/);
+      else assert.match(instructions, /<spine_scope id="1\.1" assignment="1\.1\.2">/);
+    }
+  }
+});

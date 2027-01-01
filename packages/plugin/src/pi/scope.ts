@@ -55,11 +55,11 @@ function attribute(value: string): string {
 
 /** Remove our own patch before replaying it, including after a native collapse. */
 function withoutScope(messages: Messages): Messages {
-  return messages.flatMap((message): Messages => {
+  return messages.flatMap((message, index): Messages => {
     if (message.role !== "system" || !message.sections || !(SECTION in message.sections)) return [message];
     const { sections: { [SECTION]: _previous, ...sections }, ...rest } = message;
     if (Object.keys(sections).length > 0) return [{ ...rest, sections }];
-    if (rest.content === "" && !rest.toolsAdded && !rest.toolsRemoved) return [];
+    if (index !== 0 && rest.content === "" && !rest.toolsAdded && !rest.toolsRemoved) return [];
     return [rest];
   });
 }
@@ -104,8 +104,13 @@ Your assigned work is already an active scope. Do not close or replace the inher
 ${nodePrompt().trim()}
 </spine_scope>`;
   }
-  // Without a reliable creation anchor, stay outside every call/result group.
-  if (at < 0) at = messages[0]?.role === "system" ? 1 : 0;
-  messages.splice(at, 0, { role: "system", content: "", sections: { [SECTION]: scope }, timestamp: 0 });
+  // Without a reliable creation anchor, patch the leading system rather
+  // than risk inserting an instruction inside a call/result group.
+  const head = messages[0];
+  if (at < 0 && head?.role === "system") {
+    messages[0] = { ...head, sections: { ...head.sections, [SECTION]: scope } };
+  } else {
+    messages.splice(Math.max(at, 0), 0, { role: "system", content: "", sections: { [SECTION]: scope }, timestamp: 0 });
+  }
   return messages;
 }

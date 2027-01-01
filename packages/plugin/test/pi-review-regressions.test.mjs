@@ -165,8 +165,13 @@ for(const scenario of ["duplicate-invalid","duplicate-valid","invalid"]) test(`R
     const tools = getCurrentTools(messages).map(tool => tool.name);
     assert.ok(tools.includes("spine_open"));
     assert.equal(tools.includes("spine_spawn"), id === "parent");
-    assert.equal(getCurrentSystemPrompt(messages).includes("spine_spawn"), id === "parent");
-    if (id !== "parent") assert.doesNotMatch(transcript, /Use spine_spawn/);
+    const system = getCurrentSystemPrompt(messages);
+    assert.equal(system.includes("spine_spawn"), id === "parent");
+    assert.doesNotMatch(system, /return alpha|return beta|alpha memory|beta memory/);
+    if (id !== "parent") {
+      assert.doesNotMatch(transcript, /Use spine_spawn/);
+      assert.ok(system.includes(`<spine_scope id="1" assignment="1.${id === "alpha" ? 1 : 2}">`));
+    } else assert.doesNotMatch(system, /<spine_scope /);
   }
   assert.equal(arrivalEntries(entries).length,expected);
   assert.equal(rows.filter(r=>request(r,"parent")).length,3);
