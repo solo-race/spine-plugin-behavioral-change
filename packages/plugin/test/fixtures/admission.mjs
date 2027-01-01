@@ -22,7 +22,18 @@ export default function (pi) {
 
   // These run *after* Spine. A veto skips execute and tool_result entirely.
   pi.on("message_end", ({ message }) => {
-    if (message.role === "assistant") trace("assistant", message.content.map(c => c.id).join(","));
+    if (message.role === "assistant") {
+      trace("assistant", message.content.map(c => c.id).join(","));
+      // Pi executes the final replacement, not the version Spine saw earlier.
+      if (message.content[0]?.id === "edited-spawn") {
+        return { message: { ...message, content: [...message.content,
+          { type: "toolCall", id: "added-open", name: "spine_open", arguments: { goal: "added-open" } }] } };
+      }
+      if (message.content[0]?.id === "edited-close") {
+        return { message: { ...message, content: [...message.content,
+          { type: "toolCall", id: "added-ping", name: "ping", arguments: {} }] } };
+      }
+    }
     if (message.role === "toolResult") trace("end", message.toolCallId);
   });
   pi.on("tool_call", ({ toolCallId: id }) => {

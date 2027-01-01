@@ -1727,10 +1727,11 @@ function controlToolAdmission(
     return { block: true, reason: `Spine durability is faulted: ${detail}` };
   }
   if (slot.current === null) return undefined;
-  const reason = slot.current.lifecycle.responseRefusal(toolCallId, toolName) ?? spineToolRefusal(
+  const { sources } = slot.current.branch.read();
+  const reason = slot.current.lifecycle.responseRefusal(toolCallId, toolName, sources) ?? spineToolRefusal(
     slot.current.latestContext.projection,
     toolName,
-    enteredArrivals(slot.current.branch.read().sources),
+    enteredArrivals(sources),
     (ctx.sessionManager.getHeader() as { birth?: number[] } | null)?.birth ?? null,
     slot.current.lifecycle.responseCalls,
   );

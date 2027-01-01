@@ -16,6 +16,7 @@ import {
   type SpineToolName,
 } from "@spinejit/spine-sdk/host";
 import { isPiHostSystemMessage, PiSourceBindings, sourceObservation, type PiAgentMessage, type PiToolCall } from "./messages.js";
+import type { PiReplaySource } from "./recovery.js";
 
 export const PI_SPINE_TOOL_NAMES = SPINE_TOOL_NAMES;
 
@@ -57,6 +58,7 @@ export class PiSamplingLifecycle {
   // Immutable identities, in response order, including calls Pi will reject
   // during schema validation (those never reach tool_call).
   #response: Pick<PiToolCall, "id" | "name">[] = [];
+  #responseBoundary: number | null = null;
   #fault: unknown = null;
 
   constructor(
@@ -79,7 +81,15 @@ export class PiSamplingLifecycle {
     return this.#response.length;
   }
 
-  responseRefusal(id: string, name: SpineToolName): string | null {
+  responseRefusal(id: string, name: SpineToolName, sources: readonly PiReplaySource[]): string | null {
+    // Later message_end handlers can replace the whole reply. Pi saves and
+    // executes that final version. Refresh once from this sampling's source,
+    // never from a previous assistant or a globally matched call id.
+    if (this.#responseBoundary !== null) {
+      const saved = sources.find(s => s.boundary === this.#responseBoundary)?.message;
+      if (saved?.role === "assistant") this.#response = responseCalls(saved);
+      this.#responseBoundary = null;
+    }
     const calls = this.#response;
     if (name === "spine_spawn") {
       if (calls.some(call => isSpineToolName(call.name) && call.name !== name)) {
@@ -98,9 +108,8 @@ export class PiSamplingLifecycle {
   async observeMessage(message: PiAgentMessage): Promise<void> {
     if (isPiHostSystemMessage(message)) return;
     if (message.role === "assistant" && this.#samplingActive) {
-      this.#response = message.content
-        .filter((part) => part.type === "toolCall")
-        .map(({ id, name }) => ({ id, name }));
+      this.#responseBoundary = this.#nextBoundary;
+      this.#response = responseCalls(message);
     }
     await this.#guard(async () => {
       const observation = sourceObservation(message, this.#nextBoundary);
@@ -223,6 +232,7 @@ export class PiSamplingLifecycle {
       this.#executions.clear();
       this.#staged = null;
       this.#response = [];
+      this.#responseBoundary = null;
     });
   }
 
@@ -300,6 +310,7 @@ export class PiSamplingLifecycle {
       this.#samplingActive = false;
       this.#staged = null;
       this.#response = [];
+      this.#responseBoundary = null;
       if (result.type === "committed" && this.#contextVersion === targetVersion) {
         this.#publishedContextVersion = targetVersion;
       }
@@ -327,6 +338,10 @@ export class PiSamplingLifecycle {
     }
   }
 
+}
+
+function responseCalls(message: Extract<PiAgentMessage, { role: "assistant" }>) {
+  return message.content.filter(part => part.type === "toolCall").map(({ id, name }) => ({ id, name }));
 }
 
 export function buildCompactBarrier(

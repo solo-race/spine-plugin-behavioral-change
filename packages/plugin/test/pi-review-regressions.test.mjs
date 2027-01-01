@@ -544,8 +544,11 @@ test("real Pi: response-wide control admission, sequential fallback and nested t
     [[open("denied"), next("n3")], "n3", "1.2.2.2"],
     [[close("mixed-close"), open("o4"), open("blocked")], "o4", "1.2.2.2.1"],
     [[close("c3")], "c3", "1.2.2.2"],
+    [[spawn("edited-spawn"), open("added-open")], "added-open", "1.2.2.2.2"],
+    [[close("edited-close"), call("added-ping", "ping")], null, "1.2.2.2.2"],
   ];
-  await writeFile(f.gate, JSON.stringify(cases.map(([calls]) => calls)));
+  // A later message_end extension adds these calls after Spine's handler.
+  await writeFile(f.gate, JSON.stringify(cases.map(([calls]) => calls.filter(c => !c.id.startsWith("added-")))));
   const extension = fileURLToPath(new URL("./fixtures/admission.mjs", import.meta.url));
   const run = f.launch("matrix", { extensions: [extension, "builtin:codemode"], args: ["--tools", "+codemode"] });
   run.send({id:"start", type:"prompt", message:"start"});
@@ -578,7 +581,7 @@ test("real Pi: response-wide control admission, sequential fallback and nested t
   assert.deepEqual(steps("failed"), ["call", "execute", "result"]);
   for (const id of ["s1","s2","s3","s4","s5","s6","blank","blocked"]) assert.deepEqual(steps(id), []);
   assert.match(byId("s6").content[0].text, /unique|duplicate/i);
-  for (const id of ["c1", "c2", "mixed-close"]) assert.match(byId(id).content[0].text, /only tool call/);
+  for (const id of ["c1", "c2", "mixed-close", "edited-close"]) assert.match(byId(id).content[0].text, /only tool call/);
   const nested = byId("nested").details;
   for (const name of ["spine_open","spine_close","spine_next","spine_spawn"]) {
     assert.deepEqual(nested[name], {isError: true, text: `Tool ${name} not found`});
