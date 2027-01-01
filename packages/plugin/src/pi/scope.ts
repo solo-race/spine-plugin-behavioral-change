@@ -21,12 +21,14 @@ export function scopeAnchor(
   projection: SpineProjection,
   sources: readonly PiReplaySource[],
   cells: readonly MaterializedPiContextCell[],
+  canAnchor?: (entryId: string) => boolean,
 ): ScopeAnchor | undefined {
   const id = projection.cursor.join(".");
   const node = projection.nodes.find(n => n.id.join(".") === id);
   if (node?.kind !== "Task") return;
   const source = sources.find(s => s.boundary === node.start);
   if (!source?.entryId || source.message.role !== "assistant") return;
+  if (canAnchor && !canAnchor(source.entryId)) return;
   const cell = cells.find(({ origin }) => origin.type === "entry" && origin.entryId === source.entryId);
   if (cell?.message.role === "assistant") return { id, message: cell.message };
 }
@@ -99,6 +101,7 @@ Your assigned work is already an active scope. Do not close or replace the inher
     const visible = opening?.role === "assistant" && opening.content.some(part =>
       part.type === "toolCall" && (part.name === "spine_open" || part.name === "spine_next") &&
       typeof part.arguments.goal === "string" && part.arguments.goal.trim() === node.summary);
+    if (!visible) at = -1;
     const goal = visible && node.summary ? ` summary="${attribute(node.summary)}"` : "";
     scope = `<spine_scope id="${id}" parent="${node.parent.join(".")}"${goal}>
 ${nodePrompt().trim()}

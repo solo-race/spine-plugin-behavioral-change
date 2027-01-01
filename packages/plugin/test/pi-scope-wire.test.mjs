@@ -195,6 +195,33 @@ for (const model of [flash, reasoning]) {
   });
 }
 
+test("a replacement group with only the old call id cannot anchor a request scope", async t => {
+  for (const name of ["probe", "spine_open"]) {
+    const { run } = await fixture(t, reasoning, {}, undefined, pi => {
+      pi.on("context", ({ messages }) => {
+        const index = messages.findIndex(m => m.role === "assistant");
+        if (index < 0) return;
+        // Replace the original group entirely. Even the same goal and a
+        // globally unique call id are not a trusted link to that assistant.
+        messages.splice(index, 2,
+          { role: "user", content: "another question", timestamp: 1 },
+          { ...assistant(call("req", name, name === "probe" ? {} : { goal: parent })), timestamp: 2 },
+          { role: "toolResult", toolCallId: "req", toolName: name, isError: false, timestamp: 3,
+            content: [{ type: "text", text: "replacement result" }] });
+      });
+    });
+    const [, request] = await run([
+      assistant(call("req", "spine_open", { goal: parent })), fauxAssistantMessage("done"),
+    ]);
+    const { input } = await serialize(reasoning, request);
+    checkPairs(input);
+    assert.match(input[0].content, /<spine_scope id="1\.1"/);
+    assert.doesNotMatch(input[0].content, /PARENT_scope|replacement result/);
+    assert.match(JSON.stringify(input), /another question/);
+    assert.match(JSON.stringify(input), /replacement result/);
+  }
+});
+
 test("Pi idle warming reuses the projected request, not a new sampling", async t => {
   const commits = [];
   const model = { ...flash, promptCache: { short: 10.5, long: 10.5 } };

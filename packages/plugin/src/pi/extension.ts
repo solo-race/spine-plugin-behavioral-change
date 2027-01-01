@@ -1340,7 +1340,18 @@ function matchMessages(known: readonly PiAgentMessage[], incoming: readonly PiAg
   indexCallers(incoming).forEach((caller, at) => {
     if (caller >= 0 && places[caller]! < 0) places[at] = -1;
   });
-  return { places, calls };
+  // Folding can use weaker evidence (including a call id alone). Placement
+  // of an instruction requires the unique saved message id or an unchanged,
+  // unambiguous assistant message from an older session.
+  function canAnchor(place: number): boolean {
+    if (place < 0) return false;
+    const at = places.indexOf(place);
+    if (at < 0) return false;
+    const unique = (key: string) => byKey.get(key) === place && again.get(key) === at;
+    if (keys[at]![0]!.some(unique)) return true;
+    return keys[at]![2]!.some(unique) && matchesPiCopy(known[place], incoming[at]);
+  }
+  return { places, calls, canAnchor };
 }
 
 /** What a request sends, and why Spine could not fold it, if it could not. */
@@ -1361,7 +1372,7 @@ function foldEditedRequest(
   const projected = branchMessages(entries);
   const known = entries.flatMap(({ sourceEntry: { id } }, pos) =>
     projected.get(id)!.map((message, slot) => ({ id, pos, slot, message })));
-  const { places, calls } = matchMessages(known.map(item => item.message), incoming);
+  const { places, calls, canAnchor } = matchMessages(known.map(item => item.message), incoming);
   // A call that changed the tree and is gone while an unknown one is there can be the same call, rewritten or moved.
   // Then nothing may repeat what it said, so this request opens no new fold.
   const committed = committedCalls(entries);
@@ -1414,7 +1425,10 @@ function foldEditedRequest(
     messages.push(cell.message);
   }
   while (next < own.length) messages.push(own[next++]!.message);
-  return rewritten.size === 0 ? { messages, unfolded: null, anchor: scopeAnchor(published.projection, sources, cells) } : {
+  return rewritten.size === 0 ? {
+    messages, unfolded: null,
+    anchor: scopeAnchor(published.projection, sources, cells, id => canAnchor(known.findIndex(item => item.id === id))),
+  } : {
     messages: withoutAnyReasoning(messages),
     unfolded: "an extension rewrote a Spine call, and Spine cannot tell which one it was.",
   };
