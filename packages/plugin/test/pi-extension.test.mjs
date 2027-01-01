@@ -2964,3 +2964,129 @@ test("after a compaction the tree widget says the earlier branches were compacte
   assert.equal(ctx.aborts, 0);
   await pi.emit("session_shutdown", { type: "session_shutdown", reason: "quit" }, ctx.context);
 });
+
+for (const [label, memory, diagnostic] of [
+  ["ASCII exact", "a".repeat(32768), "d".repeat(4096)],
+  ["ASCII over", "a".repeat(32769), "d".repeat(4097)],
+  ["UTF-8 exact", "界".repeat(10922) + "ab", "界".repeat(1365) + "a"],
+  ["UTF-8 over", "界".repeat(10923), "界".repeat(1366)],
+]) test(`recover child results through canonical byte limits twice: ${label}`, async () => {
+  const dir = await mkdtemp(join(tmpdir(), "spine-recover-limits-"));
+  const sessionFile = join(dir, "parent.jsonl");
+  const id = "pi-limit-restart";
+  const original = mockPi();
+  const branch = recordBranch(original);
+  const first = extensionContext(id, { sessionFile, branch });
+  const children = [];
+  original.api.exec = (_cmd, args) => new Promise(resolve => children.push({args, resolve}));
+  createPiExtension()(original.api);
+  await original.emit("session_start", { reason: "new" }, first.context);
+  await original.emit("message_end", { message: user("request") }, first.context);
+  const inFlight = sample(original, first, [{ id: "spawn-1", name: "spine_spawn", input: {tasks: SPAWN_TASKS} }]);
+  await until(() => children.length === 2);
+  const alpha = children.find(c => c.args.at(-1).includes("You are: alpha"));
+  const beta = children.find(c => c.args.at(-1).includes("You are: beta"));
+  await appendChildEntries(alpha.args[alpha.args.indexOf("--session") + 1], [assistant([{type:"text", text:memory}])]);
+  await appendChildEntries(beta.args[beta.args.indexOf("--session") + 1], [{...assistant([], "error"), errorMessage: diagnostic}]);
+  await original.emit("session_shutdown", {reason:"quit"}, first.context);
+  children.forEach(c => c.resolve({stdout:"", stderr:"", code:0, killed:false}));
+  await inFlight;
+
+  let saved = branch;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const replay = mockPi();
+    const activeBranch = recordBranch(replay);
+    activeBranch.push(...structuredClone(saved));
+    const context = extensionContext(id, {sessionFile, branch:activeBranch});
+    context.context.hasUI = false;
+    replay.api.exec = () => assert.fail("recovery must not execute child again");
+    createPiExtension()(replay.api);
+    await replay.emit("session_start", {reason:"resume"}, context.context);
+    if (attempt === 0) {
+      assert.equal(replay.sent.length, 2);
+      const arrivals = replay.sent.map(([m]) => m.details.arrival);
+      const alphaArrival = arrivals.find(a => a.producer.join(".") === "1.1");
+      const betaArrival = arrivals.find(a => a.producer.join(".") === "1.2");
+      const bytes = Buffer.byteLength(memory);
+      if (bytes <= 32768) {
+        assert.equal(alphaArrival.outcome, "completed");
+        assert.equal(alphaArrival.memory, memory);
+      } else {
+        assert.equal(alphaArrival.outcome, "errored");
+        assert.match(alphaArrival.diagnostic, /memory exceeds 32768 bytes/);
+        assert.equal(alphaArrival.memory, undefined);
+      }
+      assert.equal(betaArrival.outcome, "errored");
+      assert.ok(Buffer.byteLength(betaArrival.diagnostic) <= 4096);
+      if (Buffer.byteLength(diagnostic) <= 4096) assert.equal(betaArrival.diagnostic, diagnostic);
+      for (const [message] of replay.sent) await replay.emit("message_end", {message}, context.context);
+    } else {
+      assert.equal(replay.sent.length, 0);
+    }
+    const result = await sample(replay, context, [], "continue");
+    assert.ok(result.context.length > 0);
+    assert.equal(context.aborts, 0);
+    assert.equal(activeBranch.filter(e => e.customType === "spine.arrival").length, 2);
+    saved = activeBranch;
+    await replay.emit("session_shutdown", {reason:"quit"}, context.context);
+  }
+});
+
+for (const scenario of ["both-fail", "second-fails-during-guidance", "stop-with-queued-dialog"]) test(`TUI recovery decisions are serialized: ${scenario}`, async () => {
+  const dir = await mkdtemp(join(tmpdir(), "spine-tuirecovery-"));
+  const pi = mockPi();
+  const branch = recordBranch(pi);
+  const proc = [];
+  const dialogs = [];
+  let active;
+  const show = (kind, signal) => {
+    assert.equal(active, undefined, "Pi TUI has a single selector/input slot; overlapping prompts overwrite it");
+    return new Promise(resolve => {
+      const finish = value => {
+        if (active?.finish !== finish) return;
+        active = undefined;
+        signal.removeEventListener("abort", abort);
+        resolve(value);
+      };
+      const abort = () => finish(undefined);
+      active = {kind, finish};
+      dialogs.push(kind);
+      signal.addEventListener("abort", abort, {once:true});
+      if (signal.aborted) abort();
+    });
+  };
+  const ctx = extensionContext("pi-tui-recovery", {
+    sessionFile: join(dir, "parent.jsonl"), branch,
+    select: (_title, _choices, options) => show("select", options.signal),
+    input: (_title, _placeholder, options) => show("input", options.signal),
+  });
+  const abort = new AbortController();
+  ctx.context.signal = abort.signal;
+  pi.api.exec = (_command, args) => new Promise(resolve => proc.push({args, resolve}));
+  createPiExtension()(pi.api);
+  await pi.emit("session_start", {reason:"new"}, ctx.context);
+  await pi.emit("message_end", {message:user("request")}, ctx.context);
+  const inFlight = sample(pi, ctx, [{id:"spawn-1", name:"spine_spawn", input:{tasks:SPAWN_TASKS}}]);
+  await until(() => proc.length === 2);
+  proc[0].resolve({stdout:"", stderr:"child failed", code:17});
+  await until(() => active?.kind === "select");
+  if (scenario === "second-fails-during-guidance") {
+    active.finish("Continue");
+    await until(() => active?.kind === "input");
+  }
+  proc[1].resolve({stdout:"", stderr:"child failed", code:17});
+  await new Promise(resolve => setTimeout(resolve, 30));
+  if (scenario === "stop-with-queued-dialog") abort.abort();
+  else {
+    active.finish(scenario === "second-fails-during-guidance" ? undefined : "Abandon");
+    await until(() => active?.kind === "select");
+    active.finish("Abandon");
+  }
+  await inFlight;
+  assert.equal(active, undefined);
+  assert.deepEqual(dialogs, scenario === "stop-with-queued-dialog" ? ["select"] :
+    scenario === "second-fails-during-guidance" ? ["select","input","select"] : ["select","select"]);
+  assert.equal(pi.sent.length, 2);
+  assert.equal(proc.length, 2, "no automatic retry");
+  assert.equal(ctx.aborts, 0);
+});

@@ -1,0 +1,245 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { spawn } from "node:child_process";
+import { mkdtemp, readFile, mkdir, writeFile, rm, access } from "node:fs/promises";
+import { join, resolve } from "node:path";
+import { tmpdir } from "node:os";
+import { readFileSync } from "node:fs";
+import { createInterface } from "node:readline";
+import { fileURLToPath } from "node:url";
+import { PiSpawnBudget } from "../dist/pi/spawn-budget.js";
+const root=fileURLToPath(new URL("../../..",import.meta.url));
+const cli=resolve(root,"node_modules/@earendil-works/pi-coding-agent/dist/cli.js");
+const spine=fileURLToPath(new URL("../dist/pi/extension.js",import.meta.url));
+const provider=fileURLToPath(new URL("./fixtures/review-provider.mjs",import.meta.url));
+const receipt=fileURLToPath(new URL("./fixtures/review-receipt.mjs",import.meta.url));
+const observer=fileURLToPath(new URL("./fixtures/review-observer.mjs",import.meta.url));
+const budgetModule=new URL("../dist/pi/spawn-budget.js",import.meta.url).href;
+const delay=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+const alive=pid=>{
+  try {
+    process.kill(pid,0);
+    if (process.platform==="linux") {
+      try { if (/^Z/.test(readFileSync(`/proc/${pid}/stat`,"utf8").split(") ").at(-1))) return false; } catch {}
+    }
+    return true;
+  } catch { return false; }
+};
+async function jsonl(file){
+  try{return (await readFile(file,"utf8")).trim().split("\n").filter(Boolean).map(JSON.parse);}
+  catch(error){if(error.code==="ENOENT")return [];throw error;}
+}
+async function fixture(t){
+  const dir=await mkdtemp(join(tmpdir(),"spine-review-"));
+  const agent=join(dir,"agent");await mkdir(agent);
+  const log=join(dir,"calls.jsonl");
+  const session=join(dir,"parent.jsonl");
+  const marker=join(dir,"ordinary-marker");
+  const gate=join(dir,"gate"), blocked=join(dir,"blocked");
+  const children=[];
+  t.after(async()=>{
+    for(const proc of children) if(proc.exitCode===null && proc.signalCode===null) proc.kill("SIGTERM");
+    await Promise.all(children.map(proc=>proc.closed));
+    const rows=await jsonl(log);
+    for(const row of rows)if(row.budget?.directory && row.budget.directory.startsWith(join(tmpdir(),"pi-spine-budget-"))) {
+      // Only this test's isolated child budget, after all private test processes exited.
+      if (row.id==="parent" || !alive(row.pid)) await rm(row.budget.directory,{recursive:true,force:true});
+    }
+    await rm(dir,{recursive:true,force:true});
+  });
+  const launch=(scenario,{extensions=[spine],args=[],rpc=true}={})=>{
+    const proc=spawn(process.execPath,[cli,"--mode",rpc?"rpc":"json", ...(!rpc?["-p"]:[]),
+      "--no-extensions",...extensions.flatMap(x=>["--extension",x]),"--extension",provider,
+      "--provider","spine-review-fixture","--model","fixture","--session",session,...args],
+      {cwd:dir,env:{PATH:process.env.PATH,HOME:dir,PI_CODING_AGENT_DIR:agent,
+      SPINE_REVIEW_SCENARIO:scenario,SPINE_REVIEW_LOG:log,SPINE_REVIEW_MARKER:marker,
+      SPINE_REVIEW_GATE:gate,SPINE_REVIEW_OBSERVER:blocked},stdio:["pipe","pipe","pipe"]});
+    children.push(proc);
+    if(!rpc)proc.stdin.end();
+    const events=[];let stderr="";
+    proc.stderr.on("data",d=>stderr+=d);
+    createInterface({input:proc.stdout}).on("line",line=>{try{events.push(JSON.parse(line));}catch{}});
+    proc.closed=new Promise(resolve=>proc.once("close",(code,signal)=>resolve({code,signal})));
+    const send=message=>proc.stdin.write(JSON.stringify(message)+"\n");
+    const until=async predicate=>{
+      for(let i=0;i<500;i++){if(await predicate())return;await delay(30);}
+      assert.fail(JSON.stringify(events.slice(-6)).slice(0,10000)+"\n"+stderr);
+    };
+    return {proc,events,send,until,stderr:()=>stderr};
+  };
+  return {dir,log,session,marker,gate,blocked,launch,records:()=>jsonl(log),entries:()=>jsonl(session)};
+}
+const request=(r,id)=>r.id===id&&r.point==="request";
+const arrivalEntries=rows=>rows.filter(e=>e.customType==="spine.arrival");
+const childRequests=rows=>rows.filter(r=>r.id!=="parent"&&r.point==="request");
+
+for(const kind of ["revoked","duplicate","missing-ledger","valid"]) test(`R2: child CLI admission ${kind}`, {timeout:25000},async t=>{
+  const f=await fixture(t);
+  const budget=PiSpawnBudget.root();
+  const [slot]=budget.reserve(2);
+  const flag=budget.childFlag(slot);
+  const identity=JSON.parse(flag.slice("--spine-budget=".length));
+  t.after(()=>rm(identity.directory,{recursive:true,force:true}));
+  if(kind==="revoked")await budget.release([slot]);
+  if(kind==="duplicate")PiSpawnBudget.inherit(JSON.stringify(identity));
+  if(kind==="missing-ledger")await rm(join(identity.directory,"ledger.json"));
+  const child=f.launch("admission",{rpc:false,args:["--spine-child=true",`--spine-parent-pid=${process.pid}`,flag,"probe ordinary tool"]});
+  const result=await child.proc.closed;
+  const calls=await f.records();
+  if(kind==="valid"){
+    assert.equal(result.code,0,child.stderr());assert.equal(await readFile(f.marker,"utf8"),"ran");
+    assert.ok(calls.some(r=>r.point==="request"));
+  }else{
+    assert.notEqual(result.code,0,child.stderr());assert.match(child.stderr(),/Spine Spawn admission failed/);
+    assert.equal(calls.length,0);await assert.rejects(access(f.marker),{code:"ENOENT"});
+  }
+});
+
+for(const order of ["before","after"]) for(const steer of [false,true]) test(`R4: other boundary entries ${order} Spine, steer=${steer}`,{timeout:25000},async t=>{
+  const f=await fixture(t);
+  const r=f.launch("normal",{extensions:order==="before"?[receipt,spine]:[spine,receipt]});
+  r.send({id:"prompt",type:"prompt",message:"start"});
+  if(steer){await r.until(async()=>childRequests(await f.records()).length>0);r.send({id:"steer",type:"steer",message:"STEER_REVIEW"});await r.until(()=>r.events.some(e=>e.id==="steer"&&e.success));}
+  await r.until(()=>r.events.some(e=>e.type==="agent_end"));
+  const entries=await f.entries(), rows=await f.records();
+  assert.equal(entries.filter(e=>e.customType==="review.receipt").length,1);
+  assert.equal(entries.filter(e=>e.customType==="review.message").length,1);
+  assert.deepEqual(arrivalEntries(entries).map(e=>e.details.arrival.producer.join(".")),["1.1","1.2"]);
+  const types=entries.filter(e=>["review.receipt","review.message","spine.arrival"].includes(e.customType)).map(e=>e.customType);
+  assert.deepEqual(types,order==="before"?["review.receipt","review.message","spine.arrival","spine.arrival"]:["spine.arrival","spine.arrival","review.receipt","review.message"]);
+  const last=rows.filter(r=>request(r,"parent")).at(-1).transcript;
+  assert.match(last,/VISIBLE_REVIEW_MESSAGE/);assert.doesNotMatch(last,/non-model-receipt/);
+  if(steer)assert.match(last,/STEER_REVIEW/);
+  for(const customType of ["review.receipt","review.message","spine.arrival"])assert.ok(r.events.some(e=>e.type==="entry_appended"&&e.entry?.customType===customType));
+});
+
+for(const scenario of ["duplicate-invalid","duplicate-valid","invalid"]) test(`R5: ${scenario} and next batch`,{timeout:30000},async t=>{
+  const f=await fixture(t),r=f.launch(scenario);
+  r.send({id:"prompt",type:"prompt",message:"start"});
+  await r.until(()=>r.events.some(e=>e.type==="agent_end"));
+  const entries=await f.entries(), rows=await f.records();
+  const expected=scenario==="invalid"?2:4;
+  assert.equal(childRequests(rows).length,expected);
+  assert.equal(arrivalEntries(entries).length,expected);
+  assert.equal(rows.filter(r=>request(r,"parent")).length,3);
+  assert.ok(entries.some(e=>e.message?.role==="toolResult"&&e.message.isError));
+  assert.equal(entries.filter(e=>e.customType==="spine.fault.v1").length,0);
+});
+
+test("R6: release failure retains completed results and execution refs, blocks subsequent reservation",{timeout:30000},async t=>{
+  const f=await fixture(t),r=f.launch("cleanup");
+  r.send({id:"prompt",type:"prompt",message:"start"});
+  await r.until(()=>r.events.some(e=>e.type==="agent_end"));
+  const entries=await f.entries();
+  const arrivals=arrivalEntries(entries).map(e=>e.details.arrival);
+  assert.deepEqual(arrivals.map(a=>[a.outcome,a.memory]),[["completed","alpha memory"],["completed","beta memory"]]);
+  assert.ok(arrivals.every(a=>a.execution_ref));
+  assert.equal(entries.filter(e=>e.customType==="spine.spawn.status.v1"&&e.data.status==="cleanup_error").length,2);
+  assert.equal(childRequests(await f.records()).length,2);
+  assert.ok(entries.some(e=>e.message?.role==="toolResult"&&JSON.stringify(e.message).includes("budget cleanup failed")));
+});
+
+for(const scenario of ["observer-abort","observer-throw"])test(`R8: ${scenario} stops children before completing observer boundary`,{timeout:30000},async t=>{
+  const f=await fixture(t),r=f.launch(scenario,{extensions:[observer]});
+  r.send({id:"prompt",type:"prompt",message:"start"});
+  await r.until(async()=>childRequests(await f.records()).length===2);
+  const pids=childRequests(await f.records()).map(r=>r.pid);
+  await access(f.blocked);
+  if(scenario==="observer-abort"){
+    r.send({id:"abort",type:"abort"});
+    await r.until(()=>pids.every(pid=>!alive(pid)));
+    await writeFile(f.gate,"release");
+    await r.until(()=>r.events.some(e=>e.id==="abort"&&e.success));
+  }else{
+    await writeFile(f.gate,"release");
+    await r.until(()=>pids.every(pid=>!alive(pid)));
+    await r.until(()=>r.events.some(e=>e.type==="agent_end"));
+  }
+  const rows=await f.records();
+  assert.equal(rows.filter(r=>request(r,"parent")).length,1);
+  assert.equal(rows.filter(r=>r.id!=="parent"&&r.point==="done").length,0);
+});
+
+test("R1: real RPC resume twice after oversized child result",{timeout:45000},async t=>{
+  const f=await fixture(t),r=f.launch("restart");
+  r.send({id:"prompt",type:"prompt",message:"start"});
+  await r.until(async()=> (await f.entries()).some(e=>e.customType==="spine.spawn.status.v1"&&e.data?.producer?.join(".")==="1.1"&&e.data.status==="errored"));
+  r.proc.kill("SIGKILL");await r.proc.closed;
+  // Wait for the actual orphan to exit before opening the same parent session.
+  await r.until(async()=>childRequests(await f.records()).every(row=>!alive(row.pid)));
+  const before=childRequests(await f.records()).length;
+  for(let attempt=0;attempt<2;attempt++){
+    const resumed=f.launch("resume");
+    resumed.send({id:"prompt",type:"prompt",message:"continue"});
+    await resumed.until(()=>resumed.events.some(e=>e.type==="agent_end"));
+    const entries=await f.entries();
+    const arrivals=arrivalEntries(entries).map(e=>e.details.arrival);
+    assert.equal(arrivals.length,2);
+    assert.equal(arrivals[0].outcome,"errored");assert.match(arrivals[0].diagnostic,/exceeds 32768 bytes/);
+    assert.equal(arrivals[0].memory,undefined);
+    assert.equal(childRequests(await f.records()).length,before);
+    assert.ok((await f.records()).filter(row=>request(row,"parent")).length>=attempt+2);
+    resumed.proc.kill("SIGTERM");await resumed.proc.closed;
+  }
+});
+
+for(const keepDescendant of [false,true]) test(`R7: process retry revokes stale reservations, live descendant=${keepDescendant}`,{timeout:15000},async t=>{
+  const budget=PiSpawnBudget.root({maxAgents:5,maxDepth:2});
+  const [a,b]=budget.reserve(2);
+  const encoded=slot=>budget.childFlag(slot).slice("--spine-budget=".length);
+  const directory=JSON.parse(encoded(a)).directory;
+  const processes=[];
+  const worker=async(text,args)=>{
+    const proc=spawn(process.execPath,["--input-type=module","-e",text,...args],{stdio:["pipe","pipe","pipe"]});
+    processes.push(proc);
+    const line=await new Promise((resolve,reject)=>{
+      createInterface({input:proc.stdout}).once("line",resolve);
+      proc.once("error",reject);
+      proc.once("exit",code=>reject(new Error("test process exited before claim: "+code)));
+    });
+    return {proc,line,closed:new Promise(resolve=>proc.once("close",resolve))};
+  };
+  t.after(async()=>{
+    for(const proc of processes) if(proc.exitCode===null&&proc.signalCode===null)proc.kill("SIGKILL");
+    await rm(directory,{recursive:true,force:true});
+  });
+  const script=`import {PiSpawnBudget} from ${JSON.stringify(budgetModule)};
+    const budget=PiSpawnBudget.inherit(process.argv[1]);
+    const slots=budget.reserve(2);
+    console.log(JSON.stringify(slots.map(s=>budget.childFlag(s).slice("--spine-budget=".length))));
+    process.stdin.resume();`;
+  const old=await worker(script,[encoded(a)]);
+  const credentials=JSON.parse(old.line);
+  let keeper;
+  if(keepDescendant)keeper=await worker(`import {PiSpawnBudget} from ${JSON.stringify(budgetModule)};
+    PiSpawnBudget.inherit(process.argv[1]);console.log("claimed");process.stdin.resume();`,[credentials[0]]);
+  old.proc.kill("SIGKILL");await old.closed;
+  await budget.release([b]);
+  await budget.clearOwner(a);
+  for(const credential of credentials) assert.throws(()=>PiSpawnBudget.inherit(credential),/no reserved slot/);
+  const replacement=PiSpawnBudget.inherit(encoded(a));
+  const fresh=replacement.reserve(2);
+  assert.equal(fresh.length,2);
+  if(keepDescendant){
+    // Five occupied positions: root, replacement, two new tasks, and a
+    // still-live retired descendant. Its PID stays accounted for.
+    assert.equal(alive(keeper.proc.pid),true);
+    assert.throws(()=>budget.reserve(2),/capacity/);
+    keeper.proc.kill("SIGKILL");await keeper.closed;
+  }
+  await replacement.release(fresh);
+  assert.equal(budget.reserve(2).length,2);
+});
+
+test("R2: parent joins explicit admission failure without running rejected worker",{timeout:25000},async t=>{
+  const f=await fixture(t),r=f.launch("admission-parent",{extensions:[observer]});
+  r.send({id:"prompt",type:"prompt",message:"start"});
+  await r.until(()=>r.events.some(e=>e.type==="agent_end"));
+  const entries=await f.entries();
+  const arrivals=arrivalEntries(entries).map(e=>e.details.arrival);
+  assert.equal(arrivals.length,2);
+  assert.equal(arrivals[0].outcome,"errored");
+  assert.match(arrivals[0].diagnostic,/Spine Spawn admission failed/);
+  assert.equal(arrivals[1].outcome,"completed");
+  assert.deepEqual(childRequests(await f.records()).map(row=>row.id),["beta"]);
+});
