@@ -12,6 +12,9 @@ fs.appendFileSync = (file, data, ...args) => {
       fs.appendFileSync = append;
       syncBuiltinESMExports();
       fs.writeFileSync(process.env.SPINE_REVIEW_MARKER, data);
+      if (process.env.SPINE_REVIEW_FRAGMENT === "short") append(file, data.slice(0, 64), ...args);
+      // Same growth, but not a prefix of the failed append. Leave this tail alone.
+      if (process.env.SPINE_REVIEW_FRAGMENT === "foreign") append(file, "x".repeat(64), ...args);
       throw Object.assign(new Error("injected EIO: " + entry.data.status), { code: "EIO" });
     }
   }

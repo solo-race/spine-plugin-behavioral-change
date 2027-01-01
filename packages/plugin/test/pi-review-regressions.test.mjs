@@ -48,13 +48,13 @@ async function fixture(t){
     }
     await rm(dir,{recursive:true,force:true});
   });
-  const launch=(scenario,{extensions=[spine],args=[],rpc=true,failStatus,wrapper=[]}={})=>{
+  const launch=(scenario,{extensions=[spine],args=[],rpc=true,failStatus,fragment,wrapper=[]}={})=>{
     const proc=spawn(process.execPath,[...wrapper,...(failStatus?["--import",statusFault]:[]),cli,"--mode",rpc?"rpc":"json", ...(!rpc?["-p"]:[]),
       "--no-extensions",...extensions.flatMap(x=>["--extension",x]),"--extension",provider,
       "--provider","spine-review-fixture","--model","fixture","--session",session,...args],
       {cwd:dir,env:{PATH:process.env.PATH,HOME:dir,PI_CODING_AGENT_DIR:agent,
       SPINE_REVIEW_SCENARIO:scenario,SPINE_REVIEW_LOG:log,SPINE_REVIEW_MARKER:marker,SPINE_REVIEW_FAIL_STATUS:failStatus,
-      SPINE_REVIEW_GATE:gate,SPINE_REVIEW_OBSERVER:blocked},stdio:["pipe","pipe","pipe"]});
+      SPINE_REVIEW_FRAGMENT:fragment,SPINE_REVIEW_GATE:gate,SPINE_REVIEW_OBSERVER:blocked},stdio:["pipe","pipe","pipe"]});
     children.push(proc);
     if(!rpc)proc.stdin.end();
     const events=[];let stderr="";
@@ -185,21 +185,33 @@ function assertParentChain(entries) {
   }
 }
 
-for(const failStatus of ["starting","completed","cleanup_error"]) test(`F1: resume twice after ${failStatus} append fails`,{timeout:60000},async t=>{
+// Only the injected short writes may leave malformed lines. Record them,
+// but check what Pi actually replayed rather than failing in our JSON reader.
+async function readDamagedSession(file){
+  const entries=[],badLines=[];
+  for(const line of (await readFile(file,"utf8")).split("\n")){
+    if(!line) continue;
+    try {entries.push(JSON.parse(line));}
+    catch {badLines.push(line);}
+  }
+  return {entries,badLines};
+}
+
+for(const [failStatus,fragment] of [
+  ["starting"],["completed"],["cleanup_error"],["starting","short"],["completed","short"],
+]) test(`F1: resume twice after ${failStatus} ${fragment?"short write":"append fails"}`,{timeout:60000},async t=>{
   const f=await fixture(t);
   const cleanup=failStatus==="cleanup_error";
-  const r=f.launch(cleanup?"cleanup":"normal",{extensions:[receipt,spine],failStatus});
-  r.send({id:"prompt",type:"prompt",message:"start"});
+  const r=f.launch(cleanup?"cleanup":"normal",{extensions:[receipt,spine],failStatus,fragment});
+  r.send({id:"prompt",type:"prompt",message:"Delegate"});
   if(cleanup) await installCleanupFault(f,r);
   await r.until(()=>r.events.some(e=>e.type==="agent_settled"));
   assert.equal(r.events.find(e=>e.type==="agent_settled").aborted,true);
   assert.match(r.stderr(),/Spine Spawn status/);
   assert.match(r.stderr(),new RegExp("injected EIO: "+failStatus));
-  const failed=JSON.parse(await readFile(f.marker,"utf8"));
-  const entries=await f.entries(), rows=await f.records();
-  assertParentChain(entries);
-  // Pi still commits other extensions' boundary drafts after an abort.
-  assert.equal(entries.find(e=>e.customType==="review.receipt")?.parentId,failed.parentId);
+  const attempted=await readFile(f.marker,"utf8"), failed=JSON.parse(attempted);
+  const readParent=async()=>fragment?readDamagedSession(f.session):{entries:await f.entries(),badLines:[]};
+  const {entries}=await readParent(), rows=await f.records();
   assert.ok(!entries.some(e=>e.customType==="spine.fault.v1"));
   assert.equal(arrivalEntries(entries).length,0);
   assert.equal(rows.filter(row=>request(row,"parent")).length,1);
@@ -228,12 +240,18 @@ for(const failStatus of ["starting","completed","cleanup_error"]) test(`F1: resu
 
   for(let attempt=0;attempt<2;attempt++){
     const resumed=f.launch("resume");
-    resumed.send({id:"prompt",type:"prompt",message:"continue"});
+    resumed.send({id:"prompt",type:"prompt",message:"Continue"});
     await resumed.until(()=>resumed.events.some(e=>e.type==="agent_settled"));
     assert.equal(resumed.events.find(e=>e.type==="agent_settled").aborted,false);
-    const chain=await f.entries(), calls=await f.records();
+    const calls=await f.records(), parents=calls.filter(row=>request(row,"parent"));
+    assert.equal(parents.length,attempt+2);
+    const transcript=parents.at(-1).transcript;
+    assert.match(transcript,/Delegate/);
+    assert.match(transcript,/VISIBLE_REVIEW_MESSAGE/);
+    for(const memory of completed.values()) assert.ok(transcript.includes(memory),`missing ${memory} on restart ${attempt+1}`);
+    const {entries:chain,badLines}=await readParent();
+    assert.deepEqual(badLines,fragment?[attempted.slice(0,64)]:[]);
     assertParentChain(chain);
-    assert.equal(calls.filter(row=>request(row,"parent")).length,attempt+2);
     assert.equal(childRequests(calls).length,workers.length);
     const arrivals=arrivalEntries(chain).map(e=>e.details.arrival);
     assert.deepEqual(arrivals.map(a=>a.producer.join(".")),["1.1","1.2"]);
@@ -243,6 +261,41 @@ for(const failStatus of ["starting","completed","cleanup_error"]) test(`F1: resu
       assert.equal(arrival.memory,memory);
     }
     resumed.proc.kill("SIGTERM");await resumed.proc.closed;
+  }
+  // Pi still commits other extensions' boundary drafts after an abort.
+  assert.equal(entries.find(e=>e.customType==="review.receipt")?.parentId,failed.parentId);
+  assertParentChain(entries);
+});
+
+test("F1: foreign fragment swallows receipt; both restarts reject the missing parent",{timeout:60000},async t=>{
+  const f=await fixture(t);
+  const r=f.launch("normal",{extensions:[receipt,spine],failStatus:"starting",fragment:"foreign"});
+  r.send({id:"prompt",type:"prompt",message:"Delegate"});
+  await r.until(()=>r.events.some(e=>e.type==="agent_settled"));
+  assert.equal(r.events.find(e=>e.type==="agent_settled").aborted,true);
+  r.proc.kill("SIGTERM");await r.proc.closed;
+
+  const {entries,badLines}=await readDamagedSession(f.session);
+  assert.equal(badLines.length,1);
+  // The extension must not insert a separator after somebody else's bytes.
+  assert.equal(badLines[0].slice(0,64),"x".repeat(64));
+  const swallowed=JSON.parse(badLines[0].slice(64));
+  assert.equal(swallowed.customType,"review.receipt");
+  assert.equal(entries.find(e=>e.customType==="review.message").parentId,swallowed.id);
+  const before=await f.records();
+  assert.equal(before.filter(row=>request(row,"parent")).length,1);
+  assert.equal(childRequests(before).length,0);
+  for(let attempt=0;attempt<2;attempt++){
+    const resumed=f.launch("resume");
+    resumed.send({id:"prompt",type:"prompt",message:"Continue"});
+    await resumed.until(()=>resumed.events.some(e=>e.type==="agent_settled"));
+    resumed.proc.kill("SIGTERM");await resumed.proc.closed;
+    assert.ok(resumed.stderr().includes("Pi session branch is missing parent "+swallowed.id),resumed.stderr());
+    assert.equal(resumed.events.find(e=>e.type==="agent_settled").aborted,true);
+    assert.deepEqual(await f.records(),before);
+    const current=await readDamagedSession(f.session);
+    assert.deepEqual(current.badLines,badLines);
+    assert.ok(!current.entries.some(e=>e.customType==="spine.fault.v1"||e.customType==="spine.arrival"));
   }
 });
 
