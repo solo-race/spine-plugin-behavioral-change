@@ -41,6 +41,7 @@ import {
 } from "@spinejit/spine-sdk/host";
 import { Type } from "typebox";
 
+import { projectScope, scopeAnchor, type ScopeAnchor } from "./scope.js";
 import { PI_SPINE_CONFIG } from "./config.js";
 import { BUDGET_FLAG, PiSpawnBudget, PI_SPAWN_MIN_TASKS, PI_SPAWN_MAX_TASKS, type PiSpawnLimits } from "./spawn-budget.js";
 import { watchParent } from "./parent-watch.js";
@@ -256,6 +257,8 @@ interface ActivePiSession {
   arrivalOrder: string[];
   startedBirths: Set<string>;
   latestContext: PublishedContext;
+  scopeAnchor?: ScopeAnchor | undefined;
+  promptOptions?: { forceSystemPrompt?: string | undefined };
   branch: LivePiBranch;
   bindings: PiSourceBindings;
 }
@@ -668,7 +671,8 @@ function registerLifecycleHandlers(
       assertCurrentSession(slot, session);
       const branch = session.branch.read();
       const leaf = branch.entries.at(-1)?.id ?? null;
-      const { messages, unfolded } = materializeFromBranch(session.latestContext, session.bindings, branch, event);
+      const { messages, unfolded, anchor } = materializeFromBranch(session.latestContext, session.bindings, branch, event);
+      session.scopeAnchor = anchor;
       if (unfolded && !slot.unfolded) {
         const notice = `Spine sent a request without folding it: ${unfolded} Load Spine before the extension that did this.`;
         pi.appendEntry("spine.fold_degraded.v1", {
@@ -695,6 +699,20 @@ function registerLifecycleHandlers(
       return { messages: [] };
     }
   });
+  pi.on("context_with_system", async ({ messages }, ctx) => {
+    if (slot.mode !== "sdk" || slot.fault !== null) return;
+    try {
+      const session = await requireSession(slot);
+      assertCurrentSession(slot, session);
+      const birth = (ctx.sessionManager.getHeader?.() as { birth?: number[] } | null)?.birth;
+      return { messages: projectScope(messages, session.latestContext.projection, session.scopeAnchor,
+        birth, () => session.runtime.nodePrompt()) };
+    } catch (cause) {
+      // Pi reports a thrown hook error but proceeds with the old transcript.
+      if (slot.current === null && isAbortError(slot.fault)) return;
+      faultAndAbort(pi, slot, ctx, { hook: "context_with_system", stage: "project_scope" }, cause);
+    }
+  });
   pi.on("agent_settled", async (event, ctx) => {
     if (slot.mode !== "sdk" || slot.current === null || slot.fault !== null) return;
     const { children, latestContext } = slot.current;
@@ -717,6 +735,8 @@ function registerLifecycleHandlers(
     await observePersistedPiSources(session);
     const options = event.systemPromptOptions;
     if (options === undefined) return;
+    // Later handlers can also set forceSystemPrompt on these same options.
+    session.promptOptions = options;
     // An earlier handler that returned { systemPrompt } makes Pi send that text
     // as the whole prompt and ignore appendSystemPrompt, so extend it instead.
     if (options.forceSystemPrompt !== undefined) {
@@ -1299,6 +1319,7 @@ function matchMessages(known: readonly PiAgentMessage[], incoming: readonly PiAg
 /** What a request sends, and why Spine could not fold it, if it could not. */
 interface MaterializedRequest {
   messages: PiAgentMessage[];
+  anchor?: ScopeAnchor | undefined;
   unfolded: string | null;
 }
 
@@ -1366,7 +1387,7 @@ function foldEditedRequest(
     messages.push(cell.message);
   }
   while (next < own.length) messages.push(own[next++]!.message);
-  return rewritten.size === 0 ? { messages, unfolded: null } : {
+  return rewritten.size === 0 ? { messages, unfolded: null, anchor: scopeAnchor(published.projection, sources, cells) } : {
     messages: withoutAnyReasoning(messages),
     unfolded: "an extension rewrote a Spine call, and Spine cannot tell which one it was.",
   };
@@ -1419,7 +1440,11 @@ function materializeFromBranch(
     }
   }
   const cells = materializeWithEdits(published, bindings, projection.entries, sources ?? [], branchMessages(projection.entries));
-  return { messages: cells.map(cell => cell.message), unfolded: null };
+  return {
+    messages: cells.map(cell => cell.message),
+    unfolded: null,
+    anchor: request && sources ? scopeAnchor(published.projection, sources, cells) : undefined,
+  };
 }
 
 async function initializeSession(
@@ -2026,7 +2051,11 @@ function disposeCurrent(slot: MutableSessionSlot): void {
 /** The tree the model saw when it made the call being admitted. */
 function admittedToolResult(slot: MutableSessionSlot, name: SpineToolName, input: Record<string, unknown>): string {
   if (slot.current === null) throw new Error("a Spine tool ran before its session published a context");
-  return spineToolResult(slot.current.latestContext.projection, name, input, slot.current.runtime.nodePrompt());
+  // AgentSession replaces ALL system messages after context_with_system
+  // when an extension forces a prompt. Only that path still needs the rules
+  // in the receipt. Never rewrite a receipt already in the transcript.
+  const prompt = slot.current.promptOptions?.forceSystemPrompt === undefined ? "" : slot.current.runtime.nodePrompt();
+  return spineToolResult(slot.current.latestContext.projection, name, input, prompt);
 }
 
 function toolResult(text: string) {
