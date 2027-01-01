@@ -7,6 +7,7 @@ export default function(pi) {
   const child = scenario === "admission" || process.argv.includes("--spine-child=true");
   const budgetFlag = process.argv.find(arg => arg.startsWith("--spine-budget="));
   const budget = budgetFlag ? JSON.parse(budgetFlag.slice("--spine-budget=".length)) : null;
+  const session = process.argv[process.argv.indexOf("--session") + 1];
   pi.registerProvider("spine-review-fixture", {
     baseUrl: "http://127.0.0.1:1", apiKey: "fixture-not-a-real-credential", api: "spine-review-fixture-api",
     models:[{id:"fixture",name:"Offline review fixture",reasoning:false,input:["text"],contextWindow:100000,maxTokens:1000,
@@ -17,7 +18,7 @@ export default function(pi) {
       const id = child ? (process.argv.at(-1).includes("You are: alpha") ? "alpha" : "beta") : "parent";
       ++requests;
       const log = point => appendFileSync(process.env.SPINE_REVIEW_LOG,
-        JSON.stringify({id,point,requests,pid:process.pid,budget,transcript})+"\n");
+        JSON.stringify({id,point,requests,pid:process.pid,budget,session,transcript})+"\n");
       log("request");
       void (async () => {
         if (child && scenario.startsWith("observer-unicode-")) {

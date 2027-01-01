@@ -2312,7 +2312,7 @@ test('canonical child inherits host compaction via --spine-child-compaction=host
   assert.equal(projectedJson.includes("RAW_CLOSED_SUBTREE_NOISE_9999"), false);
   await h.emit("session_shutdown");
 
-  // 2. Top-level session (--spine-child=false) ignores --spine-child-compaction=host.
+  // 2. Top-level session (--spine-child absent) ignores --spine-child-compaction=host.
   const hTop = createHarness("toplevel-ignores-child-compaction");
   hTop.api.getFlag = (name) => (name === "spine-child-compaction" ? "host" : false);
   createPiExtension()(hTop.api);

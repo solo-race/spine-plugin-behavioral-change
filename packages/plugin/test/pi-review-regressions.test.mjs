@@ -205,7 +205,21 @@ for(const failStatus of ["starting","completed","cleanup_error"]) test(`F1: resu
   assert.equal(rows.filter(row=>request(row,"parent")).length,1);
   const workers=childRequests(rows);
   assert.ok(workers.every(w=>!alive(w.pid)));
+  // The first failed release may cancel a slower peer. Snapshot every durable
+  // final reply, including replies written before their status reached Pi.
+  const completed=new Map();
+  for(const {session,id} of workers){
+    const [header,...log]=await jsonl(session);
+    assert.deepEqual(header.birth,id==="alpha"?[1,1]:[1,2]);
+    const reply=log.slice(header.inheritedEntryCount).findLast(e=>
+      e.message?.role==="assistant"&&e.message.stopReason==="stop");
+    if(!reply) continue;
+    const memory=reply.message.content[0].text;
+    assert.equal(memory,id+" memory");
+    completed.set(header.birth.join("."),memory);
+  }
   if(failStatus==="starting") assert.equal(workers.length,0);
+  else assert.ok(completed.has(failed.data.producer.join(".")));
   if(failStatus==="completed") {
     const ledger=JSON.parse(await readFile(join(workers[0].budget.directory,"ledger.json"),"utf8"));
     assert.deepEqual(ledger.slots,["root"]);
@@ -223,10 +237,10 @@ for(const failStatus of ["starting","completed","cleanup_error"]) test(`F1: resu
     assert.equal(childRequests(calls).length,workers.length);
     const arrivals=arrivalEntries(chain).map(e=>e.details.arrival);
     assert.deepEqual(arrivals.map(a=>a.producer.join(".")),["1.1","1.2"]);
-    for(const [index,arrival] of arrivals.entries()){
-      if(failStatus==="starting") assert.equal(arrival.outcome,"aborted");
-      else if(cleanup||arrival.producer.join(".")===failed.data.producer.join(".")) assert.equal(arrival.outcome,"completed");
-      if(arrival.outcome==="completed") assert.equal(arrival.memory,index===0?"alpha memory":"beta memory");
+    for(const arrival of arrivals){
+      const memory=completed.get(arrival.producer.join("."));
+      assert.equal(arrival.outcome,memory===undefined?"aborted":"completed");
+      assert.equal(arrival.memory,memory);
     }
     resumed.proc.kill("SIGTERM");await resumed.proc.closed;
   }
