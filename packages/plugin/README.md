@@ -22,6 +22,26 @@ Run `/spine-tree` to browse it, or `/spine-tree 1.2` to open node 1.2's memory.
 
 Browsing does not switch the session, move the agent or send a message.
 
+## Pi-specific behavioral fork
+
+Spawn now joins the batch at the Pi 1.1 turn boundary. The parent cannot
+sample while its children execute; RPC status and steer remain available
+(steering is delivered to the parent on its next request). Child results
+return together, in assignment order. The default quota is four agents
+including the root, two to three children per call, and depth one. To
+configure the shared tree budget, use a wrapper extension:
+
+```ts
+import { createPiExtension } from "@spinejit/pi-spinejit/pi/extension";
+export default createPiExtension({ spawnLimits: { maxAgents: 6, maxDepth: 2 } });
+```
+
+This quota covers only Spine Spawn descendants; ordinary multiagent plugins
+remain independent. DSH retains its original behavior. Abrupt restart recovers
+completed child records and reports uncertain work without automatically
+repeating it. RPC callers can observe `spine.spawn.status.v1` and
+`spine.fold_degraded.v1` custom session entries.
+
 ## Turning Spawn off
 
 `enableSpawn: false` leaves Spine serial: `spine_spawn` is not registered or
@@ -89,7 +109,7 @@ descriptions retain the operation and returned-memory guidance.
 Pi and SpineCodex now use the v6 recursive-call policy: each branch owns an
 outcome, Close returns one level, and new work begins under its direct owner.
 The global policy and Open/Close/Next descriptions are synchronized, with host
-tool names adapted. Node bodies remain empty; Spawn and parameter schemas are
+tool names adapted. The Pi-specific prompt restores node guidance; Spawn and parameter schemas are
 unchanged. The v6 Pi training and unseen-task PoC passed the exercised ownership
 and return cases; repeated memory and broader lifecycle coverage remain limits.
 

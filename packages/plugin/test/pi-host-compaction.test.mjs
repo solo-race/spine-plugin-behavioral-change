@@ -10,6 +10,7 @@ import {
   sessionEntryToContextMessages,
 } from "@earendil-works/pi-coding-agent";
 import { createPiExtension } from "../dist/pi/extension.js";
+import { PiSpawnBudget } from "../dist/pi/spawn-budget.js";
 import { buildPiReplayPlan } from "../dist/pi/recovery.js";
 
 function user(content, timestamp = 1) {
@@ -1302,7 +1303,7 @@ for (const options of [undefined, { compaction: "host" }]) {
   });
 
   test(`${mode}: equal messages are told apart by id, call or neighbours, never by guessing`, async (t) => {
-    const same = m => text(m).includes("same");
+    const same = m => text(m).includes("EQUAL_SENTINEL_42");
     const drop = nth => ms => { let seen = 0; return ms.filter(m => !same(m) || seen++ !== nth); };
     const session = async (steps, harness) => {
       const h = createHarness(undefined, harness);
@@ -1312,8 +1313,8 @@ for (const options of [undefined, { compaction: "host" }]) {
       t.after(() => h.emit("session_shutdown"));
       await h.emit("session_start", { reason: "new" });
       for (const step of steps) {
-        if (step === "same") await h.recordMessageEnd(user("same", 7));
-        else if (step === "say same") await h.recordMessageEnd(assistant([{ type: "text", text: "same" }], "stop", 7));
+        if (step === "EQUAL_SENTINEL_42") await h.recordMessageEnd(user("EQUAL_SENTINEL_42", 7));
+        else if (step === "say EQUAL_SENTINEL_42") await h.recordMessageEnd(assistant([{ type: "text", text: "EQUAL_SENTINEL_42" }], "stop", 7));
         else if (step === "open") await h.runTurn([{ id: `o${h.branch.length}`, name: "spine_open", input: { summary: "Look" } }]);
         else if (step === "close") await h.runTurn([{ id: `c${h.branch.length}`, name: "spine_close", input: { memory: "MEM" } }]);
         else await h.runTurn([], step);
@@ -1327,23 +1328,23 @@ for (const options of [undefined, { compaction: "host" }]) {
     };
 
     await t.test("[U1] or [U2] is told by the id", async () => {
-      const { h, send } = await session(["same", "same"]);
+      const { h, send } = await session(["EQUAL_SENTINEL_42", "EQUAL_SENTINEL_42"]);
       const left = async nth => text(await send(drop(nth))).match(/U[12]/g);
       assert.deepEqual([await left(0), await left(1)], [["U2"], ["U1"]]);
       assert.equal(h.aborts, 0);
     });
     await t.test("[U1] or [U2] is sent without a label in a session without ids", async () => {
-      const { h, send } = await session(["same", "same"], { ids: false });
+      const { h, send } = await session(["EQUAL_SENTINEL_42", "EQUAL_SENTINEL_42"], { ids: false });
       for (const nth of [0, 1]) {
         const sent = text(await send(drop(nth)));
-        assert.equal(sent.split("same").length, 2);
+        assert.equal(sent.split("EQUAL_SENTINEL_42").length, 2);
         assert.doesNotMatch(sent, /\[U[12]\]/);
       }
       assert.equal(h.aborts, 0);
       assert.deepEqual(h.notifications, []);
     });
     await t.test("a neighbour tells them apart", async () => {
-      const { h, send } = await session(["same", "REPLY", "same"]);
+      const { h, send } = await session(["EQUAL_SENTINEL_42", "REPLY", "EQUAL_SENTINEL_42"]);
       const [first, second] = [text(await send(drop(0))), text(await send(drop(1)))];
       assert.equal(h.aborts, 0);
       assert.match(first, /REPLY[^]*U2/);
@@ -1352,29 +1353,29 @@ for (const options of [undefined, { compaction: "host" }]) {
       assert.doesNotMatch(second, /U2/);
     });
     await t.test("both are folded away", async () => {
-      const { h, send } = await session(["open", "say same", "say same", "close", "REPLY"]);
+      const { h, send } = await session(["open", "say EQUAL_SENTINEL_42", "say EQUAL_SENTINEL_42", "close", "REPLY"]);
       const whole = await send(ms => ms);
       for (const nth of [0, 1]) assert.deepEqual((await send(drop(nth))).slice(0, whole.length), whole);
       assert.equal(h.aborts, 0);
     });
     await t.test("the first and the last are folded away, the middle one is not", async () => {
-      const steps = ["open", "say same", "close", "say same", "open", "say same", "close", "REPLY"];
+      const steps = ["open", "say EQUAL_SENTINEL_42", "close", "say EQUAL_SENTINEL_42", "open", "say EQUAL_SENTINEL_42", "close", "REPLY"];
       for (const nth of [0, 1, 2]) {
         const { h, send } = await session(steps);
         const only = ms => ms.filter(same).filter((_, i) => i === nth);
-        assert.equal(text(await send(only)).includes("same"), nth === 1);
+        assert.equal(text(await send(only)).includes("EQUAL_SENTINEL_42"), nth === 1);
         assert.equal(h.aborts, 0);
         const old = await session(steps, { ids: false });
-        assert.equal(count(await old.send(only), "same"), 1);
+        assert.equal(count(await old.send(only), "EQUAL_SENTINEL_42"), 1);
         assert.equal(old.h.aborts, 0);
       }
     });
     await t.test("a handler's own copy is not folded", async () => {
-      const { h, send } = await session(["same", "REPLY"]);
+      const { h, send } = await session(["EQUAL_SENTINEL_42", "REPLY"]);
       const sent = await send(ms => [...ms, ms[0]]);
       assert.equal(h.aborts, 0);
       assert.match(text(sent), /U1[^]*REPLY/);
-      assert.equal(sent.at(-1).content, "same");
+      assert.equal(sent.at(-1).content, "EQUAL_SENTINEL_42");
     });
   });
 }
@@ -1428,6 +1429,7 @@ test("a headless run prints why Spine did not fold a request", async (t) => {
     assert.equal(count(await h.emitContext(), "changed"), 1);
     await endRequest(h);
   }
+  assert.equal(h.entries.filter(e => e.customType === "spine.fold_degraded.v1").length, 1);
   assert.equal(printed.mock.callCount(), 1);
   assert.match(printed.mock.calls[0].arguments[0], /Spine sent a request without folding it: .*rewrote a Spine call/);
 });
@@ -1765,18 +1767,26 @@ test('host compaction preserves unarrived spawn cancel gate (both orders) and st
 
   // 2. Unarrived spawn birth cancels compaction even when Codex loads first.
   const sp = createHarness("spawn-gate-host");
-  sp.api.exec = () => new Promise(() => {}); // child stays in flight
+  const spawnController = new AbortController();
+  sp.ctx.signal = spawnController.signal;
+  let launched = 0;
+  sp.api.exec = (_command, _args, { signal }) => new Promise(resolve => {
+    launched++;
+    const end = () => resolve({ stdout: "", stderr: "stopped", code: 143 });
+    if (signal.aborted) end(); else signal.addEventListener("abort", end, {once: true});
+  }); // child stays in flight until cancelled
   sp.api.on("session_before_compact", () => ({
     compaction: { summary: "", firstKeptEntryId: "e1", tokensBefore: 10, details: {} },
   }));
   createPiExtension({ compaction: "host" })(sp.api);
   await sp.emit("session_start", { type: "session_start", reason: "new" });
   const u1 = await sp.recordMessageEnd(user("spawn a worker"));
-  await sp.runTurn([{
+  const inFlight = sp.runTurn([{
     id: "c-spawn",
     name: "spine_spawn",
     input: { tasks: [{ summary: "bg-a", prompt: "work a" }, { summary: "bg-b", prompt: "work b" }] },
   }]);
+  while (launched < 2) await new Promise(resolve => setTimeout(resolve, 5));
   const res = await sp.emit("session_before_compact", {
     type: "session_before_compact",
     preparation: {
@@ -1795,6 +1805,8 @@ test('host compaction preserves unarrived spawn cancel gate (both orders) and st
   });
   assert.deepEqual(res, { cancel: true });
   assert.match(sp.notifications.at(-1)[0], /compaction waits for spawned children/);
+  spawnController.abort();
+  await inFlight;
   await sp.emit("session_shutdown");
 });
 
@@ -2192,12 +2204,8 @@ async function runSpawnAndCaptureExec({
     const spawnRes = await h.tools.get("spine_spawn").execute("s1", spawnInput, undefined, undefined, h.ctx);
     await h.emit("tool_result", { type: "tool_result", toolCallId: "s1", toolName: "spine_spawn", input: spawnInput, ...spawnRes, isError: false });
     await h.recordMessageEnd(toolResult("s1", "spine_spawn", spawnRes.content[0].text, 5));
-    await h.emit("turn_end", { type: "turn_end", turnIndex: 1, message: spawnCall, toolResults: [] });
-
-    const deadline = Date.now() + 3000;
-    while (sent.length < 2 && Date.now() < deadline) {
-      await new Promise((r) => setTimeout(r, 10));
-    }
+    const joined = await h.emit("turn_end", { type: "turn_end", turnIndex: 1, message: spawnCall, toolResults: [] });
+    for (const entry of joined?.entries ?? []) sent.push([entry, { deliverAs: "boundary", triggerTurn: joined.continue }]);
     await h.emit("session_shutdown");
     return { execCalls, sent };
   } finally {
@@ -2324,10 +2332,12 @@ test('canonical child inherits host compaction via --spine-child-compaction=host
   await hExplicit.emit("session_shutdown");
 
   // 4. Inherited host child spawning a grandchild keeps --spine-child-compaction=host without duplicating --extension.
+  const budget = PiSpawnBudget.root({ maxAgents: 5, maxDepth: 2 });
+  const [reserved] = budget.reserve(2);
   const { execCalls } = await runSpawnAndCaptureExec({
     sessionId: "grandchild-propagates-host",
     extensionOptions: {},
-    flags: { "spine-child": true, "spine-child-compaction": "host" },
+    flags: { "spine-child": true, "spine-child-compaction": "host", "spine-budget": budget.childFlag(reserved).split("=").slice(1).join("=") },
     toolSourceInfo: { path: CANONICAL_EXTENSION_PATH, source: "cli", scope: "temporary", origin: "top-level" },
     processArgvOverride: [process.execPath, "/opt/pi/cli.js", "--no-extensions", "--extension", CANONICAL_EXTENSION_PATH],
   });

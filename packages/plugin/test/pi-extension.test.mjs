@@ -1467,11 +1467,13 @@ test("without a UI the turn boundary waits for all children, with no partial con
   await until(() => gates.length === 2);
   await new Promise((resolve) => setTimeout(resolve, 20));
   assert.equal(settled, false);
-  gates[1].resolve(await childReply(gates[1].args, "second memory"));
+  const first = gates.find(g => g.args.at(-1).includes("You are: alpha"));
+  const second = gates.find(g => g.args.at(-1).includes("You are: beta"));
+  second.resolve(await childReply(second.args, "second memory"));
   await new Promise(resolve => setTimeout(resolve, 20));
   assert.equal(settled, false);
   assert.equal(pi.sent.length, 0);
-  gates[0].resolve(await childReply(gates[0].args, "first memory"));
+  first.resolve(await childReply(first.args, "first memory"));
   await waiting;
   assert.equal(pi.sent.length, 2);
   assert.deepEqual(pi.sent.map(([m]) => m.details.arrival.memory), ["first memory", "second memory"]);

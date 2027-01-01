@@ -22,6 +22,7 @@ export default function(pi) {
       log("request");
       void (async () => {
         if (child) await new Promise(resolve => setTimeout(resolve, id === "alpha" ? 1200 : 400));
+        if (id === "beta" && process.env.SPINE_FIXTURE_FAILURE === "1") process.exit(17);
         let content, stopReason;
         if (!child && requests === 1) {
           content = [{ type: "toolCall", id: "spawn-call", name: "spine_spawn", arguments: {

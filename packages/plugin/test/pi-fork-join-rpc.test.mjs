@@ -31,14 +31,14 @@ test("shared quota rejects whole batches and honors inherited depth", async () =
   assert.equal(deep.reserve(2).length, 2);
 });
 
-for (const cancel of [false, true]) test(`real Pi RPC fork-join ${cancel ? "aborts while awaiting children" : "waits for both and accepts steer/status"}`, { timeout: 25000 }, async t => {
+for (const scenario of ["normal", "cancel", "child-failure"]) test(`real Pi RPC fork-join: ${scenario}`, { timeout: 25000 }, async t => {
   const dir = await mkdtemp(join(tmpdir(), "spine-rpc-test-"));
   const agent = join(dir, "agent");
   await mkdir(agent);
   const log = join(dir, "calls.jsonl");
   const child = spawn(process.execPath, [cli, "--mode", "rpc", "--no-extensions", "--extension", extension,
     "--extension", provider, "--provider", "spine-fixture", "--model", "fixture", "--session", join(dir, "parent.jsonl")],
-    { cwd: dir, env: { PATH: process.env.PATH, HOME: dir, PI_CODING_AGENT_DIR: agent, SPINE_FIXTURE_LOG: log }, stdio: ["pipe", "pipe", "pipe"] });
+    { cwd: dir, env: { PATH: process.env.PATH, HOME: dir, PI_CODING_AGENT_DIR: agent, SPINE_FIXTURE_LOG: log, SPINE_FIXTURE_FAILURE: scenario === "child-failure" ? "1" : "0" }, stdio: ["pipe", "pipe", "pipe"] });
   t.after(() => child.kill("SIGTERM"));
   let stderr = "";
   child.stderr.on("data", data => { stderr += data; });
@@ -61,7 +61,7 @@ for (const cancel of [false, true]) test(`real Pi RPC fork-join ${cancel ? "abor
   await until(async () => (await records()).some(r => r.id !== "parent" && r.point === "request"));
   send({ id: "status", type: "get_state" });
   await until(() => events.some(e => e.id === "status" && e.success));
-  if (cancel) {
+  if (scenario === "cancel") {
     send({ id: "abort", type: "abort" });
     await until(() => events.some(e => e.id === "abort" && e.success));
     const all = await records();
@@ -75,7 +75,9 @@ for (const cancel of [false, true]) test(`real Pi RPC fork-join ${cancel ? "abor
   const parent = all.filter(r => r.id === "parent" && r.point === "request");
   assert.equal(parent.length, 2, JSON.stringify(all));
   const joined = parent[1].transcript;
-  assert.ok(joined.indexOf("alpha memory") < joined.indexOf("beta memory") && joined.includes("alpha memory"));
+  assert.match(joined, /alpha memory/);
+  if (scenario === "normal") assert.ok(joined.indexOf("alpha memory") < joined.indexOf("beta memory"));
+  else assert.match(joined, /outcome=\\"errored\\"/);
   assert.match(joined, /User steering while waiting/);
   assert.ok(parent[1].at >= Math.max(...all.filter(r => r.id !== "parent" && r.point === "done").map(r => r.at)));
 });

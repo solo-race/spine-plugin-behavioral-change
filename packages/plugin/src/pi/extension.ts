@@ -352,10 +352,6 @@ function activatePiExtension(
   registerSpineTools(pi, slot, configToml);
   const modes = new Map<string, PiSpineMode>();
   pi.on("session_start", async (_event, ctx) => {
-    const inheritedBudget = pi.getFlag(BUDGET_FLAG);
-    slot.budget ??= typeof inheritedBudget === "string" && inheritedBudget.length > 0
-      ? await PiSpawnBudget.inheritWithRetry(inheritedBudget)
-      : PiSpawnBudget.root(pi.getFlag(CHILD_FLAG) === true ? { ...options.spawnLimits, maxDepth: 0 } : options.spawnLimits);
     const sessionId = ctx.sessionManager.getSessionId();
     const mode = modes.get(sessionId) ?? queryPiSpineMode(pi, ctx);
     modes.set(sessionId, mode);
@@ -366,6 +362,10 @@ function activatePiExtension(
       registerSpineTools(pi, slot, configToml, "hidden");
       releaseSession(slot);
     } else {
+      const inheritedBudget = pi.getFlag(BUDGET_FLAG);
+      slot.budget ??= typeof inheritedBudget === "string" && inheritedBudget.length > 0
+        ? await PiSpawnBudget.inheritWithRetry(inheritedBudget)
+        : PiSpawnBudget.root(pi.getFlag(CHILD_FLAG) === true ? { ...options.spawnLimits, maxDepth: 0 } : options.spawnLimits);
       const compactionMode = getCompactionMode();
       if (compactionMode === "spine") {
         const claim: { owner?: string } = {};
@@ -477,7 +477,7 @@ function spawnRecoveryPolicy(
   pi: ExtensionAPI,
 ): SpawnRecoveryPolicy | undefined {
   if (
-    !ctx.hasUI ||
+    ctx.mode !== "tui" || !ctx.hasUI ||
     pi.getFlag(CHILD_FLAG) ||
     typeof ctx.ui.select !== "function"
   ) {
