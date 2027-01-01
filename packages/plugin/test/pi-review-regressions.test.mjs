@@ -73,7 +73,7 @@ const request=(r,id)=>r.id===id&&r.point==="request";
 const arrivalEntries=rows=>rows.filter(e=>e.customType==="spine.arrival");
 const childRequests=rows=>rows.filter(r=>r.id!=="parent"&&r.point==="request");
 
-for(const kind of ["revoked","duplicate","missing-ledger","valid"]) test(`R2: child CLI admission ${kind}`, {timeout:25000},async t=>{
+for(const kind of ["revoked","duplicate","missing-ledger","missing-credential","valid"]) test(`R2: child CLI admission ${kind}`, {timeout:25000},async t=>{
   const f=await fixture(t);
   const budget=PiSpawnBudget.root();
   const [slot]=budget.reserve(2);
@@ -83,7 +83,7 @@ for(const kind of ["revoked","duplicate","missing-ledger","valid"]) test(`R2: ch
   if(kind==="revoked")await budget.release([slot]);
   if(kind==="duplicate")PiSpawnBudget.inherit(JSON.stringify(identity));
   if(kind==="missing-ledger")await rm(join(identity.directory,"ledger.json"));
-  const child=f.launch("admission",{rpc:false,args:["--spine-child=true",`--spine-parent-pid=${process.pid}`,flag,"probe ordinary tool"]});
+  const child=f.launch("admission",{rpc:false,args:["--spine-child=true",...(kind==="missing-credential"?[]:[`--spine-parent-pid=${process.pid}`,flag]),"probe ordinary tool"]});
   const result=await child.proc.closed;
   const calls=await f.records();
   if(kind==="valid"){
@@ -183,7 +183,7 @@ test("R1: real RPC resume twice after oversized child result",{timeout:45000},as
   }
 });
 
-for(const keepDescendant of [false,true]) test(`R7: process retry revokes stale reservations, live descendant=${keepDescendant}`,{timeout:15000},async t=>{
+for(const descendantState of ["unclaimed","dead","live"]) test(`R7: process retry revokes stale reservations, descendant=${descendantState}`,{timeout:15000},async t=>{
   const budget=PiSpawnBudget.root({maxAgents:5,maxDepth:2});
   const [a,b]=budget.reserve(2);
   const encoded=slot=>budget.childFlag(slot).slice("--spine-budget=".length);
@@ -211,8 +211,9 @@ for(const keepDescendant of [false,true]) test(`R7: process retry revokes stale 
   const old=await worker(script,[encoded(a)]);
   const credentials=JSON.parse(old.line);
   let keeper;
-  if(keepDescendant)keeper=await worker(`import {PiSpawnBudget} from ${JSON.stringify(budgetModule)};
+  if(descendantState!=="unclaimed")keeper=await worker(`import {PiSpawnBudget} from ${JSON.stringify(budgetModule)};
     PiSpawnBudget.inherit(process.argv[1]);console.log("claimed");process.stdin.resume();`,[credentials[0]]);
+  if(descendantState==="dead"){keeper.proc.kill("SIGKILL");await keeper.closed;}
   old.proc.kill("SIGKILL");await old.closed;
   await budget.release([b]);
   await budget.clearOwner(a);
@@ -220,7 +221,7 @@ for(const keepDescendant of [false,true]) test(`R7: process retry revokes stale 
   const replacement=PiSpawnBudget.inherit(encoded(a));
   const fresh=replacement.reserve(2);
   assert.equal(fresh.length,2);
-  if(keepDescendant){
+  if(descendantState==="live"){
     // Five occupied positions: root, replacement, two new tasks, and a
     // still-live retired descendant. Its PID stays accounted for.
     assert.equal(alive(keeper.proc.pid),true);

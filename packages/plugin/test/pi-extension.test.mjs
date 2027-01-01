@@ -3032,7 +3032,7 @@ for (const [label, memory, diagnostic] of [
   }
 });
 
-for (const scenario of ["both-fail", "second-fails-during-guidance", "stop-with-queued-dialog"]) test(`TUI recovery decisions are serialized: ${scenario}`, async () => {
+for (const scenario of ["both-fail", "second-fails-during-guidance", "stop-with-queued-dialog", "stop-during-guidance"]) test(`TUI recovery decisions are serialized: ${scenario}`, async () => {
   const dir = await mkdtemp(join(tmpdir(), "spine-tuirecovery-"));
   const pi = mockPi();
   const branch = recordBranch(pi);
@@ -3070,13 +3070,13 @@ for (const scenario of ["both-fail", "second-fails-during-guidance", "stop-with-
   await until(() => proc.length === 2);
   proc[0].resolve({stdout:"", stderr:"child failed", code:17});
   await until(() => active?.kind === "select");
-  if (scenario === "second-fails-during-guidance") {
+  if (scenario === "second-fails-during-guidance" || scenario === "stop-during-guidance") {
     active.finish("Continue");
     await until(() => active?.kind === "input");
   }
   proc[1].resolve({stdout:"", stderr:"child failed", code:17});
   await new Promise(resolve => setTimeout(resolve, 30));
-  if (scenario === "stop-with-queued-dialog") abort.abort();
+  if (scenario.startsWith("stop-")) abort.abort();
   else {
     active.finish(scenario === "second-fails-during-guidance" ? undefined : "Abandon");
     await until(() => active?.kind === "select");
@@ -3085,7 +3085,8 @@ for (const scenario of ["both-fail", "second-fails-during-guidance", "stop-with-
   await inFlight;
   assert.equal(active, undefined);
   assert.deepEqual(dialogs, scenario === "stop-with-queued-dialog" ? ["select"] :
-    scenario === "second-fails-during-guidance" ? ["select","input","select"] : ["select","select"]);
+    scenario === "second-fails-during-guidance" ? ["select","input","select"] :
+    scenario === "stop-during-guidance" ? ["select","input"] : ["select","select"]);
   assert.equal(pi.sent.length, 2);
   assert.equal(proc.length, 2, "no automatic retry");
   assert.equal(ctx.aborts, 0);

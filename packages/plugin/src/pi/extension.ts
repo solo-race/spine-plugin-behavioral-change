@@ -356,7 +356,8 @@ function activatePiExtension(
   pi.on("session_start", async (_event, ctx) => {
     const inheritedBudget = pi.getFlag(BUDGET_FLAG);
     const spawnedChild = pi.getFlag(CHILD_FLAG) === true &&
-      (typeof inheritedBudget === "string" || typeof pi.getFlag(PARENT_PID_FLAG) === "string");
+      (typeof inheritedBudget === "string" || typeof pi.getFlag(PARENT_PID_FLAG) === "string" ||
+        process.argv.some(arg => arg === "--spine-child" || arg === "--spine-child=true"));
     if (spawnedChild && slot.budget === undefined) {
       try {
         if (typeof inheritedBudget !== "string" || inheritedBudget.length === 0) throw new Error("Spine Spawn child is missing its reserved slot");
@@ -504,7 +505,7 @@ function spawnRecoveryPolicy(
   return {
     choose(failure, signal) {
       const decision = tail.then(async () => {
-      if (signal.aborted) return undefined;
+        if (signal.aborted) return undefined;
         const choices = [
           ...(failure.continueable ? ["Continue"] : []),
           ...(failure.retryable ? ["Retry"] : []),
@@ -781,12 +782,13 @@ function registerLifecycleHandlers(
         aborted: ctx.signal?.aborted === true,
       });
       if (session !== slot.current || commit === null || commit.type !== "committed") { await releaseReservation(slot); return; }
+      const parentSignal = ctx.signal;
       const stopChildren = () => session.children.stop();
-      ctx.signal?.addEventListener("abort", stopChildren, { once: true });
+      parentSignal?.addEventListener("abort", stopChildren, { once: true });
       try {
         boundary.stage = "launch_children";
         launchChildren(pi, ctx, slot, session, commit.projection, getCompactionMode(), childInvocation);
-        if (ctx.signal?.aborted) stopChildren();
+        if (parentSignal?.aborted) stopChildren();
         const commitInfo = {
           sessionId: ctx.sessionManager.getSessionId(),
           commit,
@@ -845,10 +847,10 @@ function registerLifecycleHandlers(
         throw cause;
       } finally {
         try {
-          await joinChildren(session, ctx.signal);
+          await joinChildren(session);
           if (slot.current === session) arrivals = drainArrivals(session);
         } finally {
-          ctx.signal?.removeEventListener("abort", stopChildren);
+          parentSignal?.removeEventListener("abort", stopChildren);
         }
       }
     });
@@ -1609,6 +1611,7 @@ async function executePiChild(
     ? [`--${CHILD_COMPACTION_FLAG}=host`]
     : [];
   const tools = pi.getActiveTools();
+  if (child.signal.aborted) return { outcome: "aborted", diagnostic: "child cancelled before invocation" };
   const result = await pi.exec(
     invocation.command,
     [
@@ -1755,6 +1758,7 @@ function launchChildren(
       executor: {
         async execute(task, child) {
           await budget.clearOwner(reservation);
+          if (child.signal.aborted) return { outcome: "aborted", diagnostic: "child cancelled before invocation" };
           prefix ??= leaf === null ? [] : ctx.sessionManager.getBranch(leaf);
           if (leaf !== null && prefix.at(-1)?.id !== leaf) throw new Error("Pi Spawn birth context is unavailable");
           return executePiChild(pi, ctx, scope, ref, prefix, peers, task, child, sessionIds, compactionMode, childInvocation, budget.childFlag(reservation));

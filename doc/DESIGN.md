@@ -290,7 +290,10 @@ id. The last valid reply of the child's own trajectory is its terminal
 memory; the same rule reads completed child logs after restart. A session
 with a missing terminal result is explicitly aborted/errored, never silently
 re-executed. Already persisted arrivals are deduplicated on replay, even
-when not yet joined in a subsequent sampling. In the TUI only, a live
+when not yet joined in a subsequent sampling. Recovery uses the same
+UTF-8 memory and diagnostic bounds as live arrivals: oversized success
+becomes an explicit error, never a truncated success. Existing corrupt
+logs written by older versions are not rewritten automatically. In the TUI only, a live
 failed attempt may offer explicit Continue/Retry/Abandon inside the same
 reservation; RPC and headless recoveries never wait for an unattended dialog.
 After restart uncertain effects are reported, not relaunched automatically.
