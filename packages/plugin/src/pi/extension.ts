@@ -116,6 +116,7 @@ import {
   type SpineToolName,
 } from "@spinejit/spine-sdk/host";
 import { childBirths, enteredArrivals, undeliveredBirths } from "./spawn-delivery.js";
+import { captureStatusAppend, isolateStatusFragment } from "./spawn-status.js";
 import {
   renderSpawnAccepted,
   renderSpawnCall,
@@ -1746,7 +1747,8 @@ function launchChildren(
   function recordStatus(producer: readonly number[], status: "starting" | SpawnArrival["outcome"] | "cleanup_error", diagnostic?: string): void {
     if (slot.current !== session || slot.fault !== null) return;
     const manager = ctx.sessionManager;
-    const previous = manager.getLeafId?.();
+    const snapshot = captureStatusAppend(manager);
+    const { previous } = snapshot;
     const data = { producer, status, diagnostic };
     try {
       pi.appendEntry(SPAWN_STATUS, data);
@@ -1756,6 +1758,8 @@ function launchChildren(
       // Do not append a fault or arrivals here: recovery reads the child logs.
       slot.fault = new Error(`Spine Spawn status not persisted: ${status}`, { cause });
       console.error("Spine Spawn status not persisted", status, cause);
+      try { isolateStatusFragment(manager, snapshot, SPAWN_STATUS, data); }
+      catch (error) { console.error("Spine Spawn could not isolate the failed status append", error); }
       // Rewinding leaves our payload in Pi's tree by reference, even across
       // /reload. Mark it so /tree can't select that missing parent later.
       Object.assign(data, { unpersisted: true });

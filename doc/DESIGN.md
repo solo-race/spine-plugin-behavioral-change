@@ -303,7 +303,16 @@ Per-child start and terminal progress emits non-model-visible
 append fails, Spine aborts the turn, stops and waits for the children, and
 leaves their results for restart rather than appending arrivals or a fault.
 Pi 1.1 advances the leaf before writing; Spine restores the prior leaf so
-other turn entries do not refer to the missing record. Pi retains the failed
+other turn entries do not refer to the missing record. A short write can
+also swallow the next extension's receipt. Before Pi commits those drafts,
+Spine appends a newline only if the same file grew at a line boundary by
+an exact byte prefix of the failed status entry. It never truncates the
+log or edits an unknown tail. If the tail cannot be isolated, Spine reports
+the error. On replay, before applying any compaction window, Spine rejects
+an active branch whose first entry refers to a missing parent and reports
+that ID without writing a fault to the disconnected branch.
+
+Pi retains the failed
 entry in memory, so Spine also vetoes `/tree` navigation to that entry
 before Pi can attach a summary or label. Existing child
 session records remain the result source. A fold matching failure emits the
