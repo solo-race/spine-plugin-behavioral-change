@@ -1,0 +1,79 @@
+import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+export interface PiSpawnLimits { maxAgents: number; maxDepth: number }
+export const PI_SPAWN_MIN_TASKS = 2;
+export const PI_SPAWN_MAX_TASKS = 3;
+const DEFAULTS = { maxAgents: 4, maxDepth: 1 };
+export const BUDGET_FLAG = "spine-budget";
+interface Ledger { limits: PiSpawnLimits; slots: string[] }
+interface Identity { directory: string; slot: string }
+
+/** One shared process tree, not one quota per child process. */
+export class PiSpawnBudget {
+  private constructor(private readonly identity: Identity, readonly limits: PiSpawnLimits) {}
+  static root(overrides?: Partial<PiSpawnLimits>): PiSpawnBudget {
+    const limits = { ...DEFAULTS, ...overrides };
+    if (!Number.isSafeInteger(limits.maxAgents) || limits.maxAgents < 1 ||
+        !Number.isSafeInteger(limits.maxDepth) || limits.maxDepth < 0) throw new Error("Invalid Spine Spawn limits");
+    const directory = mkdtempSync(join(tmpdir(), "pi-spine-budget-"));
+    writeFileSync(join(directory, "ledger.json"), JSON.stringify({ limits, slots: ["root"] }));
+    return new PiSpawnBudget({ directory, slot: "root" }, limits);
+  }
+  static inherit(encoded: string): PiSpawnBudget {
+    const identity = JSON.parse(encoded) as Identity;
+    const ledger = PiSpawnBudget.read(identity.directory);
+    if (!ledger.slots.includes(identity.slot)) throw new Error("Spine Spawn child has no reserved slot");
+    return new PiSpawnBudget(identity, ledger.limits);
+  }
+  get depth(): number { return this.identity.slot.split("/").length - 1; }
+  childFlag(slot: string): string {
+    return `--${BUDGET_FLAG}=${JSON.stringify({ directory: this.identity.directory, slot })}`;
+  }
+  reserve(count: number): string[] {
+    if (!Number.isInteger(count) || count < PI_SPAWN_MIN_TASKS || count > PI_SPAWN_MAX_TASKS) {
+      throw new Error("Spine Spawn requires 2–3 tasks per batch.");
+    }
+    if (this.depth >= this.limits.maxDepth) throw new Error("Spine Spawn maximum agent depth reached.");
+    return this.update((ledger) => {
+      if (!ledger.slots.includes(this.identity.slot)) throw new Error("Spine Spawn parent no longer owns its slot.");
+      if (ledger.slots.length + count > ledger.limits.maxAgents) throw new Error("Spine Spawn batch exceeds shared live-agent capacity.");
+      const reserved = Array.from({ length: count }, () => `${this.identity.slot}/${randomUUID()}`);
+      ledger.slots.push(...reserved);
+      return reserved;
+    });
+  }
+  async release(slots: readonly string[]): Promise<void> {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        this.update((ledger) => {
+          ledger.slots = ledger.slots.filter(slot => !slots.includes(slot));
+        });
+        return;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "EEXIST" || attempt >= 100) throw error;
+        await new Promise(resolve => setTimeout(resolve, 10));
+      }
+    }
+  }
+  private static read(directory: string): Ledger {
+    return JSON.parse(readFileSync(join(directory, "ledger.json"), "utf8")) as Ledger;
+  }
+  private update<T>(mutate: (ledger: Ledger) => T): T {
+    const { directory } = this.identity;
+    const lock = join(directory, "lock");
+    mkdirSync(lock); // contention fails closed; never partially reserve a batch
+    try {
+      const ledger = PiSpawnBudget.read(directory);
+      const result = mutate(ledger);
+      const temp = join(lock, "ledger.json");
+      writeFileSync(temp, JSON.stringify(ledger));
+      renameSync(temp, join(directory, "ledger.json"));
+      return result;
+    } finally {
+      rmSync(lock, { recursive: true, force: true });
+    }
+  }
+}
