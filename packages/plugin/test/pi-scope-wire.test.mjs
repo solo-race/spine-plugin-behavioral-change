@@ -3,6 +3,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import {
   InMemoryCredentialStore, InMemoryModelsStore, fauxAssistantMessage, fauxProvider, fauxToolCall,
 } from "@earendil-works/pi-ai";
@@ -26,7 +27,7 @@ const parent = 'PARENT_scope "&</spine_scope>';
 
 // Exercise the real AgentSession pipeline. The provider is local and distinct from
 // either catalog provider; only the API and transcript capabilities match.
-async function fixture(t, model, options = {}, entries) {
+async function fixture(t, model, options = {}, entries, beforeSpine) {
   const cwd = await mkdtemp(join(tmpdir(), "pi-scope-"));
   const settingsManager = SettingsManager.inMemory({
     retry: { enabled: true, maxRetries: 1, baseDelayMs: 1 }, compaction: { enabled: false, keepRecentTokens: 1 },
@@ -43,6 +44,7 @@ async function fixture(t, model, options = {}, entries) {
     noSkills: true, noThemes: true, noPromptTemplates: true, systemPrompt: "native prompt",
     extensionFactories: [
       pi => {
+        beforeSpine?.(pi);
         pi.registerTool({
           name: "probe", label: "probe", description: "Report a fixture value", parameters: Type.Object({}),
           async execute() {
@@ -65,7 +67,8 @@ async function fixture(t, model, options = {}, entries) {
   await resourceLoader.reload();
   const { session } = await createAgentSession({
     cwd, agentDir: cwd, settingsManager, sessionManager, modelRuntime, resourceLoader,
-    noTools: "builtin", excludeTools: ["spine_spawn"], model: { ...fake.getModel(), compat: model.compat },
+    noTools: "builtin", excludeTools: ["spine_spawn"],
+    model: { ...fake.getModel(), compat: model.compat, promptCache: model.promptCache },
   });
   t.after(async () => {
     await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
@@ -192,19 +195,50 @@ for (const model of [flash, reasoning]) {
   });
 }
 
+test("Pi idle warming reuses the projected request, not a new sampling", async t => {
+  const commits = [];
+  const model = { ...flash, promptCache: { short: 10.5, long: 10.5 } };
+  const { run, session, sessionManager } = await fixture(t, model, {
+    onSamplingCommit(info) { commits.push(info.commit); },
+  }, undefined, pi => pi.on("cache_warming_decision", () => ({ action: "warm" })));
+  session.setCacheWarmingMode("idle");
+  const requests = await run([
+    assistant(call("open", "spine_open", { goal: "scope" })), fauxAssistantMessage("done"),
+    fauxAssistantMessage("warm"),
+  ]);
+  await delay(650);
+  assert.equal(requests.length, 3);
+  assert.deepEqual(requests[2], requests[1]);
+  assert.match(JSON.stringify(requests[2]), /<spine_scope /);
+  assert.equal(commits.length, 2);
+  assert.equal(sessionManager.getBranch().filter(entry => entry.type === "usage").length, 1);
+});
+
 test("Pi AgentSession aborts on a scope projection error even though Pi catches hook exceptions", async t => {
-  const { run, sessionManager } = await fixture(t, flash, {
+  let decisions = 0;
+  const model = { ...flash, promptCache: { short: 10.5, long: 10.5 } };
+  const { run, session, sessionManager } = await fixture(t, model, {
     runtimeFactory: {
       create(thread) {
         const runtime = createNodeSpineRuntime({ thread, features: ["jit", "spawn"], configToml: PI_SPINE_CONFIG });
         return { ...runtime, nodePrompt() { throw new Error("scope interpolation failed"); } };
       },
     },
-  });
+  }, undefined, pi => pi.on("cache_warming_decision", () => {
+    decisions++;
+    return { action: "warm" };
+  }));
+  session.setCacheWarmingMode("idle");
   const requests = await run([
     assistant(call("open", "spine_open", { goal: "scope" })), fauxAssistantMessage("must not be sent"),
+    fauxAssistantMessage("must not be warmed"),
   ]);
+  // Pi 1.1 starts an independent replay timer even for the aborted stream.
+  // A 10.5-second cache lifetime triggers its first decision at 500 ms.
+  await delay(650);
+  assert.equal(decisions, 1);
   assert.equal(requests.length, 1);
+  assert.ok(!sessionManager.getBranch().some(entry => entry.type === "usage"));
   const faults = sessionManager.getBranch().filter(entry => entry.customType === "spine.fault.v1");
   assert.equal(faults.length, 1);
   assert.equal(faults[0].data.hook, "context_with_system");

@@ -726,6 +726,11 @@ function registerLifecycleHandlers(
       faultAndAbort(pi, slot, ctx, { hook: "context_with_system", stage: "project_scope" }, cause);
     }
   });
+  // Pi may cache the aborted stream's context and replay it with a fresh
+  // signal. Never warm an incomplete request after a lifecycle fault.
+  pi.on("cache_warming_decision", () => {
+    if (slot.mode === "sdk" && slot.fault !== null) return { action: "stop" };
+  });
   pi.on("agent_settled", async (event, ctx) => {
     if (slot.mode !== "sdk" || slot.current === null || slot.fault !== null) return;
     const { children, latestContext } = slot.current;
