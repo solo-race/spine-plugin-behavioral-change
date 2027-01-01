@@ -14,6 +14,7 @@ const spine=fileURLToPath(new URL("../dist/pi/extension.js",import.meta.url));
 const provider=fileURLToPath(new URL("./fixtures/review-provider.mjs",import.meta.url));
 const receipt=fileURLToPath(new URL("./fixtures/review-receipt.mjs",import.meta.url));
 const observer=fileURLToPath(new URL("./fixtures/review-observer.mjs",import.meta.url));
+const statusFault=new URL("./fixtures/review-status-fault.mjs",import.meta.url).href;
 const budgetModule=new URL("../dist/pi/spawn-budget.js",import.meta.url).href;
 const delay=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 const alive=pid=>{
@@ -47,12 +48,12 @@ async function fixture(t){
     }
     await rm(dir,{recursive:true,force:true});
   });
-  const launch=(scenario,{extensions=[spine],args=[],rpc=true}={})=>{
-    const proc=spawn(process.execPath,[cli,"--mode",rpc?"rpc":"json", ...(!rpc?["-p"]:[]),
+  const launch=(scenario,{extensions=[spine],args=[],rpc=true,failStatus}={})=>{
+    const proc=spawn(process.execPath,[...(failStatus?["--import",statusFault]:[]),cli,"--mode",rpc?"rpc":"json", ...(!rpc?["-p"]:[]),
       "--no-extensions",...extensions.flatMap(x=>["--extension",x]),"--extension",provider,
       "--provider","spine-review-fixture","--model","fixture","--session",session,...args],
       {cwd:dir,env:{PATH:process.env.PATH,HOME:dir,PI_CODING_AGENT_DIR:agent,
-      SPINE_REVIEW_SCENARIO:scenario,SPINE_REVIEW_LOG:log,SPINE_REVIEW_MARKER:marker,
+      SPINE_REVIEW_SCENARIO:scenario,SPINE_REVIEW_LOG:log,SPINE_REVIEW_MARKER:marker,SPINE_REVIEW_FAIL_STATUS:failStatus,
       SPINE_REVIEW_GATE:gate,SPINE_REVIEW_OBSERVER:blocked},stdio:["pipe","pipe","pipe"]});
     children.push(proc);
     if(!rpc)proc.stdin.end();
@@ -61,9 +62,9 @@ async function fixture(t){
     createInterface({input:proc.stdout}).on("line",line=>{try{events.push(JSON.parse(line));}catch{}});
     proc.closed=new Promise(resolve=>proc.once("close",(code,signal)=>resolve({code,signal})));
     const send=message=>proc.stdin.write(JSON.stringify(message)+"\n");
-    const until=async predicate=>{
+    const until=async (predicate,description="timed out waiting for RPC")=>{
       for(let i=0;i<500;i++){if(await predicate())return;await delay(30);}
-      assert.fail(JSON.stringify(events.slice(-6)).slice(0,10000)+"\n"+stderr);
+      assert.fail(description+"\n"+JSON.stringify(events.slice(-6)).slice(0,10000)+"\n"+stderr);
     };
     return {proc,events,send,until,stderr:()=>stderr};
   };
@@ -126,13 +127,81 @@ for(const scenario of ["duplicate-invalid","duplicate-valid","invalid"]) test(`R
   assert.equal(entries.filter(e=>e.customType==="spine.fault.v1").length,0);
 });
 
+async function installCleanupFault(f,r) {
+  await r.until(async()=>childRequests(await f.records()).length===2,
+    "cleanup fault not installed: both workers must claim their slots");
+  const workers=childRequests(await f.records());
+  const {directory}=workers[0].budget;
+  const ledger=JSON.parse(await readFile(join(directory,"ledger.json"),"utf8"));
+  assert.deepEqual(workers.map(w=>w.id).sort(),["alpha","beta"]);
+  for(const {budget,pid} of workers) assert.equal(ledger.pids[budget.slot],pid);
+  await mkdir(join(directory,"lock"));
+  await writeFile(f.gate,"lock ready");
+}
+
+function assertParentChain(entries) {
+  const seen=new Set();
+  for(const {id,parentId} of entries) {
+    if(parentId!=null) assert.ok(seen.has(parentId),`entry ${id} references missing parent ${parentId}`);
+    seen.add(id);
+  }
+}
+
+for(const failStatus of ["starting","completed","cleanup_error"]) test(`F1: resume twice after ${failStatus} append fails`,{timeout:60000},async t=>{
+  const f=await fixture(t);
+  const cleanup=failStatus==="cleanup_error";
+  const r=f.launch(cleanup?"cleanup":"normal",{extensions:[receipt,spine],failStatus});
+  r.send({id:"prompt",type:"prompt",message:"start"});
+  if(cleanup) await installCleanupFault(f,r);
+  await r.until(()=>r.events.some(e=>e.type==="agent_settled"));
+  assert.equal(r.events.find(e=>e.type==="agent_settled").aborted,true);
+  assert.match(r.stderr(),/Spine Spawn status/);
+  assert.match(r.stderr(),new RegExp("injected EIO: "+failStatus));
+  const failed=JSON.parse(await readFile(f.marker,"utf8"));
+  const entries=await f.entries(), rows=await f.records();
+  assertParentChain(entries);
+  // Pi still commits other extensions' boundary drafts after an abort.
+  assert.equal(entries.find(e=>e.customType==="review.receipt")?.parentId,failed.parentId);
+  assert.ok(!entries.some(e=>e.customType==="spine.fault.v1"));
+  assert.equal(arrivalEntries(entries).length,0);
+  assert.equal(rows.filter(row=>request(row,"parent")).length,1);
+  const workers=childRequests(rows);
+  assert.ok(workers.every(w=>!alive(w.pid)));
+  if(failStatus==="starting") assert.equal(workers.length,0);
+  if(failStatus==="completed") {
+    const ledger=JSON.parse(await readFile(join(workers[0].budget.directory,"ledger.json"),"utf8"));
+    assert.deepEqual(ledger.slots,["root"]);
+  }
+  r.proc.kill("SIGTERM");await r.proc.closed;
+
+  for(let attempt=0;attempt<2;attempt++){
+    const resumed=f.launch("resume");
+    resumed.send({id:"prompt",type:"prompt",message:"continue"});
+    await resumed.until(()=>resumed.events.some(e=>e.type==="agent_settled"));
+    assert.equal(resumed.events.find(e=>e.type==="agent_settled").aborted,false);
+    const chain=await f.entries(), calls=await f.records();
+    assertParentChain(chain);
+    assert.equal(calls.filter(row=>request(row,"parent")).length,attempt+2);
+    assert.equal(childRequests(calls).length,workers.length);
+    const arrivals=arrivalEntries(chain).map(e=>e.details.arrival);
+    assert.deepEqual(arrivals.map(a=>a.producer.join(".")),["1.1","1.2"]);
+    for(const [index,arrival] of arrivals.entries()){
+      if(failStatus==="starting") assert.equal(arrival.outcome,"aborted");
+      else if(cleanup||arrival.producer.join(".")===failed.data.producer.join(".")) assert.equal(arrival.outcome,"completed");
+      if(arrival.outcome==="completed") assert.equal(arrival.memory,index===0?"alpha memory":"beta memory");
+    }
+    resumed.proc.kill("SIGTERM");await resumed.proc.closed;
+  }
+});
+
 test("R6: release failure retains completed results and execution refs, blocks subsequent reservation",{timeout:30000},async t=>{
   const f=await fixture(t),r=f.launch("cleanup");
   r.send({id:"prompt",type:"prompt",message:"start"});
+  await installCleanupFault(f,r);
   await r.until(()=>r.events.some(e=>e.type==="agent_end"));
   const entries=await f.entries();
   const arrivals=arrivalEntries(entries).map(e=>e.details.arrival);
-  assert.deepEqual(arrivals.map(a=>[a.outcome,a.memory]),[["completed","alpha memory"],["completed","beta memory"]]);
+  assert.deepEqual(arrivals.map(a=>[a.outcome,a.memory]),[["completed","alpha memory"],["completed","beta memory"]],JSON.stringify(arrivals));
   assert.ok(arrivals.every(a=>a.execution_ref));
   assert.equal(entries.filter(e=>e.customType==="spine.spawn.status.v1"&&e.data.status==="cleanup_error").length,2);
   assert.equal(childRequests(await f.records()).length,2);

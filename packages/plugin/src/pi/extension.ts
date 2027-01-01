@@ -697,7 +697,7 @@ function registerLifecycleHandlers(
     }
   });
   pi.on("agent_settled", async (event, ctx) => {
-    if (slot.mode !== "sdk" || slot.current === null) return;
+    if (slot.mode !== "sdk" || slot.current === null || slot.fault !== null) return;
     const { children, latestContext } = slot.current;
     if (event.aborted) children.stop();
     children.settle(
@@ -788,6 +788,7 @@ function registerLifecycleHandlers(
       try {
         boundary.stage = "launch_children";
         launchChildren(pi, ctx, slot, session, commit.projection, getCompactionMode(), childInvocation);
+        if (slot.fault !== null) return;
         if (parentSignal?.aborted) stopChildren();
         const commitInfo = {
           sessionId: ctx.sessionManager.getSessionId(),
@@ -848,7 +849,7 @@ function registerLifecycleHandlers(
       } finally {
         try {
           await joinChildren(session);
-          if (slot.current === session) arrivals = drainArrivals(session);
+          if (slot.current === session && slot.fault === null) arrivals = drainArrivals(session);
         } finally {
           parentSignal?.removeEventListener("abort", stopChildren);
         }
@@ -1745,43 +1746,61 @@ function launchChildren(
   const scope = childScope(ctx);
   const refs = new Map(births.map((birth) => [birth.producer.join("."), birth]));
   const recovery = spawnRecoveryPolicy(ctx, pi);
-  session.children.launch(births, (birth, peers, signal) => {
+  function recordStatus(producer: readonly number[], status: "starting" | SpawnArrival["outcome"] | "cleanup_error", diagnostic?: string): void {
+    if (slot.current !== session || slot.fault !== null) return;
+    const manager = ctx.sessionManager;
+    const previous = manager.getLeafId?.();
+    try {
+      pi.appendEntry("spine.spawn.status.v1", { producer, status, diagnostic });
+    } catch (cause) {
+      // Pi 1.1 advances its leaf before the synchronous write. Even on abort
+      // Pi commits other extensions' turn drafts, so rewind their parent too.
+      // Do not append a fault or arrivals here: recovery reads the child logs.
+      slot.fault = new Error(`Spine Spawn status not persisted: ${status}`, { cause });
+      console.error("Spine Spawn status not persisted", status, cause);
+      if (previous != null && "branch" in manager && typeof manager.branch === "function") {
+        try { manager.branch(previous); }
+        catch (error) { console.error("Spine Spawn could not restore the Pi leaf", error); }
+      }
+      session.children.stop();
+      abortAndNotify(slot, ctx);
+    }
+  }
+
+  session.children.launch(births, async (birth, peers, signal) => {
     const ref = refs.get(birth.producer.join("."))!;
     const sessionIds = new Map<number, string>();
     const reservation = slots.get(birth.producer.join("."))!;
-    try { pi.appendEntry("spine.spawn.status.v1", { producer: birth.producer, status: "starting" }); } catch (error) { console.error("Spine Spawn status not persisted", error); }
-    return runSpawnChild({
-      producer: birth.producer,
-      task: birth.task,
-      signal,
-      ...(recovery === undefined ? {} : { recovery }),
-      executor: {
-        async execute(task, child) {
-          await budget.clearOwner(reservation);
-          if (child.signal.aborted) return { outcome: "aborted", diagnostic: "child cancelled before invocation" };
-          prefix ??= leaf === null ? [] : ctx.sessionManager.getBranch(leaf);
-          if (leaf !== null && prefix.at(-1)?.id !== leaf) throw new Error("Pi Spawn birth context is unavailable");
-          return executePiChild(pi, ctx, scope, ref, prefix, peers, task, child, sessionIds, compactionMode, childInvocation, budget.childFlag(reservation));
+    try {
+      recordStatus(birth.producer, "starting");
+      if (slot.fault !== null) return toArrival(birth.producer, { outcome: "aborted" }, true);
+      const arrival = await runSpawnChild({
+        producer: birth.producer,
+        task: birth.task,
+        signal,
+        ...(recovery === undefined ? {} : { recovery }),
+        executor: {
+          async execute(task, child) {
+            await budget.clearOwner(reservation);
+            if (child.signal.aborted) return { outcome: "aborted", diagnostic: "child cancelled before invocation" };
+            prefix ??= leaf === null ? [] : ctx.sessionManager.getBranch(leaf);
+            if (leaf !== null && prefix.at(-1)?.id !== leaf) throw new Error("Pi Spawn birth context is unavailable");
+            return executePiChild(pi, ctx, scope, ref, prefix, peers, task, child, sessionIds, compactionMode, childInvocation, budget.childFlag(reservation));
+          },
         },
-      },
-    }).catch(cause => toArrival(birth.producer, {
-      outcome: "errored", diagnostic: cause instanceof Error ? cause.message : String(cause),
-    }, signal.aborted)).then(arrival => {
-      if (slot.current === session) { try { pi.appendEntry("spine.spawn.status.v1", { producer: birth.producer, status: arrival.outcome }); } catch (error) { console.error("Spine Spawn status not persisted", error); } }
+      }).catch(cause => toArrival(birth.producer, {
+        outcome: "errored", diagnostic: cause instanceof Error ? cause.message : String(cause),
+      }, signal.aborted));
+      recordStatus(birth.producer, arrival.outcome);
       return arrival;
-    }).then(async arrival => {
+    } finally {
       try { await budget.release([reservation]); }
       catch (cause) {
         const diagnostic = cause instanceof Error ? cause.message : String(cause);
-        try {
-          if (slot.current === session) pi.appendEntry("spine.spawn.status.v1", {
-            producer: birth.producer, status: "cleanup_error", diagnostic,
-          });
-        } catch (error) { console.error("Spine Spawn cleanup status not persisted", error); }
+        recordStatus(birth.producer, "cleanup_error", diagnostic);
         console.error("Spine Spawn slot release failed", diagnostic);
       }
-      return arrival;
-    });
+    }
   });
 }
 
@@ -1947,6 +1966,10 @@ function faultAndAbort(
       console.error(JSON.stringify({ ...diagnostic, persistenceErrors: faultErrors(persistenceError) }));
     }
   }
+  abortAndNotify(slot, ctx);
+}
+
+function abortAndNotify(slot: MutableSessionSlot, ctx: ExtensionContext): void {
   ctx.abort();
   if (!slot.notified && ctx.hasUI) {
     slot.notified = true;

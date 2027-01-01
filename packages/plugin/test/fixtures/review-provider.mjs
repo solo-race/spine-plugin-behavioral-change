@@ -1,6 +1,5 @@
 import { createAssistantMessageEventStream } from "@earendil-works/pi-ai";
-import { appendFileSync, mkdirSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { appendFileSync, existsSync } from "node:fs";
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 export default function(pi) {
   let requests = 0;
@@ -21,19 +20,18 @@ export default function(pi) {
         JSON.stringify({id,point,requests,pid:process.pid,budget,transcript})+"\n");
       log("request");
       void (async () => {
-        if (child && scenario !== "admission") {
+        if (child && scenario === "cleanup") {
+          // The test installs the stale lock only after both children have
+          // claimed their slots. Neither child may finish before that point.
+          const deadline = Date.now() + 20000;
+          while (!existsSync(process.env.SPINE_REVIEW_GATE)) {
+            if (Date.now() >= deadline) throw new Error("cleanup fault lock was not installed");
+            await delay(10);
+          }
+        } else if (child && scenario !== "admission") {
           const ms = scenario === "restart" ? (id === "alpha" ? 100 : 5000)
             : scenario.startsWith("observer") ? 7000 : id === "alpha" ? 950 : 500;
           await delay(ms);
-          if (scenario === "cleanup" && id === "beta") {
-            // Reproduce a lock left by another process after both allocations.
-            for(let i=0;i<100;i++) {
-              const ledger=JSON.parse(readFileSync(join(budget.directory,"ledger.json"),"utf8"));
-              if (Object.keys(ledger.pids).length >= 3) break;
-              await delay(10);
-            }
-            mkdirSync(join(budget.directory,"lock"));
-          }
         }
         const task = (id, summary = "alpha") => ({type:"toolCall",id,name:"spine_spawn",arguments:{tasks:[
           {summary,prompt:"return alpha"},{summary:"beta",prompt:"return beta"}]}});

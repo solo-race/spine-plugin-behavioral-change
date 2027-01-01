@@ -299,7 +299,11 @@ reservation; RPC and headless recoveries never wait for an unattended dialog.
 After restart uncertain effects are reported, not relaunched automatically.
 
 Per-child start and terminal progress emits non-model-visible
-`spine.spawn.status.v1` entries as soon as the event occurs. Existing child
+`spine.spawn.status.v1` entries as soon as the event occurs. If a status
+append fails, Spine aborts the turn, stops and waits for the children, and
+leaves their results for restart rather than appending arrivals or a fault.
+Pi 1.1 advances the leaf before writing; Spine restores the prior leaf so
+other turn entries do not refer to the missing record. Existing child
 session records remain the result source. A fold matching failure emits the
 durable `spine.fold_degraded.v1` custom entry and the ordinary warning
 surface instead of depending only on stderr. Pi's RPC exposes custom entry
