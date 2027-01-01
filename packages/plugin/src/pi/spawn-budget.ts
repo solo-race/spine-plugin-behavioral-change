@@ -8,11 +8,12 @@ export const PI_SPAWN_MIN_TASKS = 2;
 export const PI_SPAWN_MAX_TASKS = 3;
 const DEFAULTS = { maxAgents: 4, maxDepth: 1 };
 export const BUDGET_FLAG = "spine-budget";
-interface Ledger { limits: PiSpawnLimits; slots: string[]; pids: Record<string, number> }
+interface Ledger { limits: PiSpawnLimits; slots: string[]; pids: Record<string, number>; retired?: string[] }
 interface Identity { directory: string; slot: string }
 
 /** One shared process tree, not one quota per child process. */
 export class PiSpawnBudget {
+  private cleanupFault: unknown;
   private constructor(private readonly identity: Identity, readonly limits: PiSpawnLimits) {}
   static root(overrides?: Partial<PiSpawnLimits>): PiSpawnBudget {
     const limits = { ...DEFAULTS, ...overrides };
@@ -27,7 +28,7 @@ export class PiSpawnBudget {
     const ledger = PiSpawnBudget.read(identity.directory);
     const budget = new PiSpawnBudget(identity, ledger.limits);
     budget.update(current => {
-      if (!current.slots.includes(identity.slot)) throw new Error("Spine Spawn child has no reserved slot");
+      if (!current.slots.includes(identity.slot) || current.retired?.includes(identity.slot)) throw new Error("Spine Spawn child has no reserved slot");
       if (current.pids[identity.slot] !== undefined) throw new Error("Spine Spawn slot is already owned");
       current.pids[identity.slot] = process.pid;
     });
@@ -47,13 +48,15 @@ export class PiSpawnBudget {
     return `--${BUDGET_FLAG}=${JSON.stringify({ directory: this.identity.directory, slot })}`;
   }
   reserve(count: number): string[] {
+    if (this.cleanupFault !== undefined) throw new Error("Spine Spawn budget cleanup failed; restart before reserving another batch", { cause: this.cleanupFault });
     if (!Number.isInteger(count) || count < PI_SPAWN_MIN_TASKS || count > PI_SPAWN_MAX_TASKS) {
       throw new Error("Spine Spawn requires 2–3 tasks per batch.");
     }
     if (this.depth >= this.limits.maxDepth) throw new Error("Spine Spawn maximum agent depth reached.");
     return this.update((ledger) => {
       this.reapOrphans(ledger);
-      if (!ledger.slots.includes(this.identity.slot)) throw new Error("Spine Spawn parent no longer owns its slot.");
+      if (!ledger.slots.includes(this.identity.slot) || ledger.retired?.includes(this.identity.slot) ||
+          ledger.pids[this.identity.slot] !== process.pid) throw new Error("Spine Spawn parent no longer owns its slot.");
       if (ledger.slots.length + count > ledger.limits.maxAgents) throw new Error("Spine Spawn batch exceeds shared live-agent capacity.");
       const reserved = Array.from({ length: count }, () => `${this.identity.slot}/${randomUUID()}`);
       ledger.slots.push(...reserved);
@@ -71,7 +74,10 @@ export class PiSpawnBudget {
         if (PiSpawnBudget.read(this.identity.directory).slots.length === 0) rmSync(this.identity.directory, { recursive: true, force: true });
         return;
       } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "EEXIST" || attempt >= 100) throw error;
+        if ((error as NodeJS.ErrnoException).code !== "EEXIST" || attempt >= 100) {
+          this.cleanupFault = error;
+          throw error;
+        }
         await new Promise(resolve => setTimeout(resolve, 10));
       }
     }
@@ -79,7 +85,18 @@ export class PiSpawnBudget {
   /** Retry/Continue may replace a process only after its previous invocation exited. */
   async clearOwner(slot: string): Promise<void> {
     for (let attempt = 0; ; attempt++) {
-      try { this.update(ledger => { delete ledger.pids[slot]; }); return; }
+      try {
+        this.update(ledger => {
+          delete ledger.pids[slot];
+          // A replacement attempt never inherits the old process's pending
+          // reservations. Retire live descendants until their OS exit, but
+          // revoke unclaimed/dead reservations now.
+          const descendants = ledger.slots.filter(candidate => candidate.startsWith(slot + "/"));
+          ledger.retired = [...new Set([...(ledger.retired ?? []), ...descendants])];
+          this.reapOrphans(ledger);
+        });
+        return;
+      }
       catch (error) {
         if ((error as NodeJS.ErrnoException).code !== "EEXIST" || attempt >= 100) throw error;
         await new Promise(resolve => setTimeout(resolve, 10));
@@ -96,13 +113,14 @@ export class PiSpawnBudget {
     ledger.slots = ledger.slots.filter(slot => {
       if (slot === "root") return true;
       const parents = slot.split("/").slice(0, -1).map((_, i, parts) => parts.slice(0, i+1).join("/"));
-      if (parents.every(parent => ledger.slots.includes(parent))) return true;
+      if (!ledger.retired?.includes(slot) && parents.every(parent => ledger.slots.includes(parent) && !ledger.retired?.includes(parent))) return true;
       const pid = ledger.pids[slot];
       if (pid === undefined) return false;
       try { process.kill(pid, 0); return true; }
       catch (error) { return (error as NodeJS.ErrnoException).code !== "ESRCH"; }
     });
     for (const slot of Object.keys(ledger.pids)) if (!ledger.slots.includes(slot)) delete ledger.pids[slot];
+    if (ledger.retired !== undefined) ledger.retired = ledger.retired.filter(slot => ledger.slots.includes(slot));
   }
   private static read(directory: string): Ledger {
     return JSON.parse(readFileSync(join(directory, "ledger.json"), "utf8")) as Ledger;

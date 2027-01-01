@@ -91,27 +91,20 @@ the same.
 
 ## Spine plugin prompt configuration
 
-Pi loads its prompt configuration from `spine.toml` in `@spinejit/spine-sdk`,
-the SpineConfig every host plugin shares. This file
-overrides the embedded `spine-core` prompt defaults, so updating the shared WASM
-artifact alone does not update Pi's configured wording.
+The default Pi entry point loads `PI_SPINE_CONFIG` from
+`packages/plugin/src/pi/config.ts` (packaged as `dist/pi/config.js`). It is
+passed to WASM as `configToml`, overriding the embedded defaults. The shared
+SDK `spine.toml` remains unchanged for DSH and other hosts. Edit the Pi-specific
+source, rebuild `@spinejit/pi-spinejit`, and reload or restart Pi to use the
+new configuration. A custom runtime factory remains responsible for its own
+configuration.
 
-Each extension activation reads one configuration snapshot for its tool catalog
-and default runtime. Tree navigation reuses it; `/new` and reload read the file
-again. A custom runtime factory remains responsible for its own configuration.
-
-The default node body is empty. Each `<spine_node>` (an opened node's in the
-result of the call that opened it, a folded node's projected) still includes
-its identity, summary, and stable status; the global JIT prompt explains those
-boundaries once. An explicit nonempty `prompt.node` remains supported. Tool
-descriptions retain the operation and returned-memory guidance.
-
-Pi and SpineCodex now use the v6 recursive-call policy: each branch owns an
-outcome, Close returns one level, and new work begins under its direct owner.
-The global policy and Open/Close/Next descriptions are synchronized, with host
-tool names adapted. The Pi-specific prompt restores node guidance; Spawn and parameter schemas are
-unchanged. The v6 Pi training and unseen-task PoC passed the exercised ownership
-and return cases; repeated memory and broader lifecycle coverage remain limits.
+The tool catalog and default session runtime use the same PI Spine config.
+The default node body is nonempty, with direct semantic ownership and
+incremental-memory guidance. Open/Next tool results carry it. The local Spawn
+tool schema limits a batch to 2–3 tasks, and admission enforces that count as
+well as shared live-agent capacity and configured depth. Other shared parameter
+fields are unchanged and come from the packaged WASM.
 
 ## Pi SDK installation and updates
 

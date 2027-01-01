@@ -115,21 +115,16 @@ SDK/host packages and Pi 1.1.0 rather than bundling them. See the
 It registers the four canonical tools (all but `spine_spawn` with
 `enableSpawn: false`) and the `/spine-tree` command, and
 uses `@spinejit/spine-sdk/node` for the packaged WASM runtime.
-Pi reads `packages/sdk/spine.toml` once per extension activation. The tool
-catalog and default session runtime share that configuration snapshot; tree
-navigation keeps it, while `/new` or reload activates the current disk version.
-The text is passed to WASM as `configToml`. The file owns the JIT text, node
-text, and tool descriptions that every host plugin uses.
-Editing these config fields does not require a WASM rebuild. Parameter-field
-descriptions, including the shared `close`/`next` memory guidance, come from
-`spine-core/src/tools.rs` and require rebuilding the packaged WASM. Pi's
-incremental-memory policy is expressed in the node prompt and configured
-`close`/`next` tool descriptions; the shared parameter schema is unchanged.
-Hosts that
-omit `configToml` still use the `spine-core` embedded default. Before each agent run, the extension's
-`before_agent_start` hook extends Pi's assembled system prompt through this
-configured runtime. Pi tool names are written in the toml. The extension does not
-rewrite them or insert a second copy of the prompt.
+The Pi default tool catalog and session runtime use the compiled
+`PI_SPINE_CONFIG` from `packages/plugin/src/pi/config.ts`. The source owns
+the default Pi JIT text, node text, and tool descriptions, independently of
+the shared SDK `spine.toml` used by DSH. Edit the Pi config source, rebuild
+the TypeScript plugin, and reload/restart Pi. No WASM rebuild is needed for
+prompt changes. A custom runtime factory owns its runtime config.
+The shared parameter schema comes from the packaged WASM; the Pi extension
+overrides the Spawn array count to 2–3 tasks and admission checks both count
+and process-tree capacity. `before_agent_start` extends Pi's assembled
+system prompt through the configured runtime.
 
 Branch policy groups reading, analysis, and verification for one result. Open a
 direct child when it needs independent work and can return a useful result;
@@ -305,8 +300,15 @@ Per-child start and terminal progress emits non-model-visible
 session records remain the result source. A fold matching failure emits the
 durable `spine.fold_degraded.v1` custom entry and the ordinary warning
 surface instead of depending only on stderr. Pi's RPC exposes custom entry
-appends and UI notifications. Consumers can recognize the diagnostic by
-its type; no Control Plane changes are part of this fork.
+appends and UI notifications. Consumers can recognize the diagnostic by its type; Control Plane
+009c475 does not forward Pi custom entry appends or notify events, so a
+separate Control Plane change is required to expose these remotely through
+that bridge. No Control Plane changes are part of this fork.
+Pi 1.1.0's host exec may not escalate a successfully sent SIGTERM to SIGKILL
+if the child ignores it (the host checks the signal-sent flag rather than
+actual exit). The plugin does not free a live slot or return a joined result
+before the child actually exits. This upstream host limitation is distinct
+from the immediate cancellation binding in the Pi turn boundary.
 
 Compaction remains refused while births have not arrived. The immediate
 Spawn tool receipt contains no child ids because their identity is assigned

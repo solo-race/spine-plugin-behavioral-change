@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { writeSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 
@@ -30,6 +31,7 @@ import {
 } from "@spinejit/spine-sdk/node";
 import {
   runSpawnChild,
+  toArrival,
   SpineToolInputError,
   type FinishSamplingResult,
   type PublishedContext,
@@ -352,6 +354,24 @@ function activatePiExtension(
   registerSpineTools(pi, slot, configToml);
   const modes = new Map<string, PiSpineMode>();
   pi.on("session_start", async (_event, ctx) => {
+    const inheritedBudget = pi.getFlag(BUDGET_FLAG);
+    const spawnedChild = pi.getFlag(CHILD_FLAG) === true &&
+      (typeof inheritedBudget === "string" || typeof pi.getFlag(PARENT_PID_FLAG) === "string");
+    if (spawnedChild && slot.budget === undefined) {
+      try {
+        if (typeof inheritedBudget !== "string" || inheritedBudget.length === 0) throw new Error("Spine Spawn child is missing its reserved slot");
+        slot.budget = await PiSpawnBudget.inheritWithRetry(inheritedBudget);
+      } catch (cause) {
+        // Pi catches session_start handler errors, so a thrown error alone lets
+        // an unaccounted CLI child run its provider and tools. Terminate this
+        // private spawned process synchronously, before any request.
+        try {
+          writeSync(2, `Spine Spawn admission failed: ${cause instanceof Error ? cause.message : String(cause)}\n`);
+        } finally {
+          process.exit(1);
+        }
+      }
+    }
     const sessionId = ctx.sessionManager.getSessionId();
     const mode = modes.get(sessionId) ?? queryPiSpineMode(pi, ctx);
     modes.set(sessionId, mode);
@@ -362,10 +382,7 @@ function activatePiExtension(
       registerSpineTools(pi, slot, configToml, "hidden");
       releaseSession(slot);
     } else {
-      const inheritedBudget = pi.getFlag(BUDGET_FLAG);
-      slot.budget ??= typeof inheritedBudget === "string" && inheritedBudget.length > 0
-        ? await PiSpawnBudget.inheritWithRetry(inheritedBudget)
-        : PiSpawnBudget.root(pi.getFlag(CHILD_FLAG) === true ? { ...options.spawnLimits, maxDepth: 0 } : options.spawnLimits);
+      slot.budget ??= PiSpawnBudget.root(pi.getFlag(CHILD_FLAG) === true ? { ...options.spawnLimits, maxDepth: 0 } : options.spawnLimits);
       const compactionMode = getCompactionMode();
       if (compactionMode === "spine") {
         const claim: { owner?: string } = {};
@@ -483,33 +500,39 @@ function spawnRecoveryPolicy(
   ) {
     return undefined;
   }
+  let tail: Promise<unknown> = Promise.resolve();
   return {
-    async choose(failure, signal) {
-      const choices = [
-        ...(failure.continueable ? ["Continue"] : []),
-        ...(failure.retryable ? ["Retry"] : []),
-        "Abandon",
-      ];
-      const unavailable = failure.continueable || failure.continueReason === undefined
-        ? ""
-        : `; Continue unavailable: ${failure.continueReason}`;
-      const choice = await ctx.ui.select(
-        `Spine Spawn child ${failure.producer.join(".")} (${failure.task.summary}) ${failure.outcome}: ${failure.diagnostic.slice(0, 240)}${unavailable}`,
-        choices,
-        { signal },
-      );
-      if (choice === undefined) return undefined;
-      if (choice === "Abandon") return { action: "abandon" };
-      const guidance = await ctx.ui.input(
-        `${choice} guidance (optional)`,
-        "Leave empty to continue without guidance",
-        { signal },
-      );
-      if (guidance === undefined) return undefined;
-      return {
-        action: choice.toLowerCase() as "continue" | "retry",
-        ...(guidance.trim().length === 0 ? {} : { guidance: guidance.trim().slice(0, 4096) }),
-      };
+    choose(failure, signal) {
+      const decision = tail.then(async () => {
+      if (signal.aborted) return undefined;
+        const choices = [
+          ...(failure.continueable ? ["Continue"] : []),
+          ...(failure.retryable ? ["Retry"] : []),
+          "Abandon",
+        ];
+        const unavailable = failure.continueable || failure.continueReason === undefined
+          ? ""
+          : `; Continue unavailable: ${failure.continueReason}`;
+        const choice = await ctx.ui.select(
+          `Spine Spawn child ${failure.producer.join(".")} (${failure.task.summary}) ${failure.outcome}: ${failure.diagnostic.slice(0, 240)}${unavailable}`,
+          choices,
+          { signal },
+        );
+        if (choice === undefined || signal.aborted) return undefined;
+        if (choice === "Abandon") return { action: "abandon" as const };
+        const guidance = await ctx.ui.input(
+          `${choice} guidance (optional)`,
+          "Leave empty to continue without guidance",
+          { signal },
+        );
+        if (guidance === undefined || signal.aborted) return undefined;
+        return {
+          action: choice.toLowerCase() as "continue" | "retry",
+          ...(guidance.trim().length === 0 ? {} : { guidance: guidance.trim().slice(0, 4096) }),
+        };
+      });
+      tail = decision.catch(() => undefined);
+      return decision;
     },
   };
 }
@@ -704,13 +727,17 @@ function registerLifecycleHandlers(
   });
   pi.on("tool_call", async (event, ctx) => {
     if (slot.mode !== "sdk") return;
+    if (event.toolName === "spine_spawn" && slot.reserved !== undefined) {
+      return { block: true, reason: "Only one Spine Spawn batch per response." };
+    }
+    let ownedReservation: string[] | undefined;
     try {
       const admission = controlToolAdmission(slot, ctx, event.toolName, event.input);
       if (admission !== undefined) return admission;
       if (event.toolName === "spine_spawn") {
-        if (slot.reserved !== undefined) return { block: true, reason: "Only one Spine Spawn batch per response." };
         try {
-          slot.reserved = slot.budget!.reserve(decodeSpawnTasks(event.input).length);
+          ownedReservation = slot.budget!.reserve(decodeSpawnTasks(event.input).length);
+          slot.reserved = ownedReservation;
         } catch (cause) {
           return { block: true, reason: (cause instanceof Error ? cause.message : String(cause)) + " Use sequential Spine branches." };
         }
@@ -722,7 +749,7 @@ function registerLifecycleHandlers(
       );
       return undefined;
     } catch (cause) {
-      if (event.toolName === "spine_spawn") await releaseReservation(slot);
+      if (ownedReservation !== undefined && slot.reserved === ownedReservation) await releaseReservation(slot);
       if (cause instanceof PiSpineToolLimitError) {
         return { block: true, reason: cause.message };
       }
@@ -754,73 +781,86 @@ function registerLifecycleHandlers(
         aborted: ctx.signal?.aborted === true,
       });
       if (session !== slot.current || commit === null || commit.type !== "committed") { await releaseReservation(slot); return; }
-      boundary.stage = "launch_children";
-      launchChildren(pi, ctx, slot, session, commit.projection, getCompactionMode(), childInvocation);
-      const commitInfo = {
-        sessionId: ctx.sessionManager.getSessionId(),
-        commit,
-        entries: onSamplingCommitPublication || onSamplingCommit ? ctx.sessionManager.getBranch() : [],
-      };
-      boundary.stage = "sampling_commit_publication";
-      const publication = await onSamplingCommitPublication?.(commitInfo);
-      if (publication !== undefined) {
-        if (publishCommitted === undefined) {
-          throw new Error("Canonical committed publication requires an active Host owner boundary");
-        }
-        const rawRecord = commit.record;
-        if (rawRecord.type !== "sampling_commit") {
-          renderSpineTree(ctx, slot, await requireSession(slot));
-          return;
-        }
-        const sampling = rawRecord.record;
-        const operationId = [
-          "spine.canonical",
-          ctx.sessionManager.getSessionId(),
-          sampling.commit_id.thread,
-          sampling.epoch,
-          sampling.commit_id.value,
-        ].join(":");
-        boundary.stage = "publish_committed";
-        await publishCommitted({
-          schema: "spine-tree-post-commit/v1",
-          effectType: publication.effectType,
-          receipt: {
-            schema: "spine-tree-receipt/v1",
-            receiptId: `receipt:${operationId}`,
-            operationId,
-            effectId: commit.transactionId,
-            targetOwner: "spine.canonical",
-            status: "committed",
-            commitId: sampling.commit_id.value,
+      const stopChildren = () => session.children.stop();
+      ctx.signal?.addEventListener("abort", stopChildren, { once: true });
+      try {
+        boundary.stage = "launch_children";
+        launchChildren(pi, ctx, slot, session, commit.projection, getCompactionMode(), childInvocation);
+        if (ctx.signal?.aborted) stopChildren();
+        const commitInfo = {
+          sessionId: ctx.sessionManager.getSessionId(),
+          commit,
+          entries: onSamplingCommitPublication || onSamplingCommit ? ctx.sessionManager.getBranch() : [],
+        };
+        boundary.stage = "sampling_commit_publication";
+        const publication = await onSamplingCommitPublication?.(commitInfo);
+        if (publication !== undefined) {
+          if (publishCommitted === undefined) {
+            throw new Error("Canonical committed publication requires an active Host owner boundary");
+          }
+          const rawRecord = commit.record;
+          if (rawRecord.type !== "sampling_commit") {
+            renderSpineTree(ctx, slot, await requireSession(slot));
+            return;
+          }
+          const sampling = rawRecord.record;
+          const operationId = [
+            "spine.canonical",
+            ctx.sessionManager.getSessionId(),
+            sampling.commit_id.thread,
+            sampling.epoch,
+            sampling.commit_id.value,
+          ].join(":");
+          boundary.stage = "publish_committed";
+          await publishCommitted({
+            schema: "spine-tree-post-commit/v1",
+            effectType: publication.effectType,
+            receipt: {
+              schema: "spine-tree-receipt/v1",
+              receiptId: `receipt:${operationId}`,
+              operationId,
+              effectId: commit.transactionId,
+              targetOwner: "spine.canonical",
+              status: "committed",
+              commitId: sampling.commit_id.value,
+              ...(publication.binding === undefined ? {} : { binding: publication.binding }),
+            },
+            record: {
+              schema: "spine.canonical.sampling-commit/v1",
+              sessionId: ctx.sessionManager.getSessionId(),
+              transactionId: commit.transactionId,
+              record: sampling,
+            },
+            projection: commit.projection,
             ...(publication.binding === undefined ? {} : { binding: publication.binding }),
-          },
-          record: {
-            schema: "spine.canonical.sampling-commit/v1",
-            sessionId: ctx.sessionManager.getSessionId(),
-            transactionId: commit.transactionId,
-            record: sampling,
-          },
-          projection: commit.projection,
-          ...(publication.binding === undefined ? {} : { binding: publication.binding }),
-        });
+          });
+        }
+        boundary.stage = "sampling_commit_observer";
+        await onSamplingCommit?.(commitInfo);
+        boundary.stage = "render_tree";
+        renderSpineTree(ctx, slot, await requireSession(slot));
+        boundary.stage = "fork_join";
+      } catch (cause) {
+        stopChildren();
+        throw cause;
+      } finally {
+        try {
+          await joinChildren(session, ctx.signal);
+          if (slot.current === session) arrivals = drainArrivals(session);
+        } finally {
+          ctx.signal?.removeEventListener("abort", stopChildren);
+        }
       }
-      boundary.stage = "sampling_commit_observer";
-      await onSamplingCommit?.(commitInfo);
-      boundary.stage = "render_tree";
-      renderSpineTree(ctx, slot, await requireSession(slot));
-      boundary.stage = "fork_join";
-      await joinChildren(session, ctx.signal);
-      if (slot.current === session) arrivals = drainArrivals(session);
     });
     if (arrivals.length === 0) return;
     // The real Pi turn boundary persists the entire ordered result set before the next sampling.
     return {
-      entries: arrivals.map((arrival) => {
+      entries: [...(event.entries ?? []), ...arrivals.map((arrival) => {
         const message = arrivalMessage(arrival);
         return { type: "custom_message" as const, customType: message.customType,
           content: message.content as string, display: true, details: message.details };
-      }),
-      continue: ctx.signal?.aborted !== true,
+      })],
+      continue: ctx.signal?.aborted !== true && slot.fault === null,
     };
   });
 
@@ -1720,10 +1760,24 @@ function launchChildren(
           return executePiChild(pi, ctx, scope, ref, prefix, peers, task, child, sessionIds, compactionMode, childInvocation, budget.childFlag(reservation));
         },
       },
-    }).then(arrival => {
+    }).catch(cause => toArrival(birth.producer, {
+      outcome: "errored", diagnostic: cause instanceof Error ? cause.message : String(cause),
+    }, signal.aborted)).then(arrival => {
       if (slot.current === session) { try { pi.appendEntry("spine.spawn.status.v1", { producer: birth.producer, status: arrival.outcome }); } catch (error) { console.error("Spine Spawn status not persisted", error); } }
       return arrival;
-    }).finally(() => budget.release([reservation]));
+    }).then(async arrival => {
+      try { await budget.release([reservation]); }
+      catch (cause) {
+        const diagnostic = cause instanceof Error ? cause.message : String(cause);
+        try {
+          if (slot.current === session) pi.appendEntry("spine.spawn.status.v1", {
+            producer: birth.producer, status: "cleanup_error", diagnostic,
+          });
+        } catch (error) { console.error("Spine Spawn cleanup status not persisted", error); }
+        console.error("Spine Spawn slot release failed", diagnostic);
+      }
+      return arrival;
+    });
   });
 }
 
@@ -1746,16 +1800,15 @@ async function recoverChildren(
   session.arrivalOrder = births.map(birth => birth.producer.join("."));
   for (const key of session.arrivalOrder) session.startedBirths.add(key);
   for (const birth of births) {
-    const latest = await latestChildSession(scope, birth);
     session.children.start(birth, async () => {
       try {
+        const latest = await latestChildSession(scope, birth);
         const terminal = latest === null ? null : readChildState(latest.path).terminal;
-        return {
-          producer: birth.producer,
-          ...(terminal ?? { outcome: "aborted" as const, diagnostic: "the parent session restarted before this child returned; inspect existing effects before retrying" }),
-        };
+        return toArrival(birth.producer, terminal ?? {
+          outcome: "aborted", diagnostic: "the parent session restarted before this child returned; inspect existing effects before retrying",
+        });
       } catch (cause) {
-        return { producer: birth.producer, outcome: "errored", diagnostic: cause instanceof Error ? cause.message : String(cause) };
+        return toArrival(birth.producer, { outcome: "errored", diagnostic: cause instanceof Error ? cause.message : String(cause) });
       }
     }, () => false);
   }
