@@ -79,9 +79,23 @@ test("summary fields retain only complete code points within the UTF-8 byte budg
     assert.equal(arrival.diagnostic, expected);
     assert.equal(arrival.execution_ref, expected);
   }
-  const blank = " ".repeat(4096) + "more";
-  assert.deepEqual(toArrival([0, 1], { outcome: "errored", diagnostic: blank, executionRef: blank }),
+});
+
+test("arrivals reject whitespace-only memory and bounded prefixes including NEXT LINE", () => {
+  for (const whitespace of [" ".repeat(4096), "\u0085".repeat(2048)]) {
+    const blank = whitespace + "more";
+    assert.deepEqual(toArrival([0, 1], { outcome: "errored", diagnostic: blank, executionRef: blank }),
+      { producer: [0, 1], outcome: "errored", diagnostic: "spawn child ended without memory" });
+  }
+  assert.deepEqual(toArrival([0, 1], { outcome: "completed", memory: " \u0085\n" }),
     { producer: [0, 1], outcome: "errored", diagnostic: "spawn child ended without memory" });
+});
+
+test("arrivals replace only unpaired surrogates, leaving valid text intact", () => {
+  const input = "\u0085🧪\ud83e!\udc12 ";
+  const expected = "\u0085🧪\ufffd!\ufffd ";
+  assert.deepEqual(toArrival([0, 1], { outcome: "completed", memory: input, diagnostic: input, executionRef: input }),
+    { producer: [0, 1], outcome: "completed", memory: expected, diagnostic: expected, execution_ref: expected });
 });
 
 test("cancellation ends as aborted unless the child had already returned", async () => {

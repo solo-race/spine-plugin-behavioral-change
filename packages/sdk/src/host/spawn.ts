@@ -159,7 +159,7 @@ export function toArrival(
 ): SpawnArrival {
   const executionRef = boundedOrNull(terminal.executionRef);
   const base = { producer: [...producer], ...(executionRef === null ? {} : { execution_ref: executionRef }) };
-  const memory = terminal.memory?.trim() ? terminal.memory : null;
+  const memory = arrivalTextOrNull(terminal.memory);
   if (terminal.outcome === "completed" && memory !== null) {
     if (utf8ByteLength(memory) <= SPINE_MAX_MEMORY_BYTES) {
       const diagnostic = boundedOrNull(terminal.diagnostic);
@@ -177,12 +177,18 @@ export function toArrival(
   return { ...base, outcome, diagnostic };
 }
 
+function arrivalTextOrNull(value: string | null | undefined): string | null {
+  // The core also treats NEXT LINE as whitespace. Match TextEncoder's
+  // replacement of lone surrogates so the same text survives JSON into WASM.
+  if (!value || !/[^\s\u0085]/u.test(value)) return null;
+  return value.replace(/\p{Surrogate}/gu, "\uFFFD");
+}
+
 function boundedOrNull(value: string | null | undefined): string | null {
   if (!value) return null;
   // encodeInto consumes only whole code points and reports the UTF-16 slice boundary.
   const { read } = new TextEncoder().encodeInto(value, new Uint8Array(SPINE_MAX_SUMMARY_BYTES));
-  const prefix = value.slice(0, read);
-  return prefix.trim() ? prefix : null;
+  return arrivalTextOrNull(value.slice(0, read));
 }
 
 function utf8ByteLength(value: string): number {
