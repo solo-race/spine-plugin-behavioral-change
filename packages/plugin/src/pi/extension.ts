@@ -29,7 +29,6 @@ import {
   type NodeSpineRuntime,
 } from "@spinejit/spine-sdk/node";
 import {
-  loadSpineConfigToml,
   runSpawnChild,
   SpineToolInputError,
   type FinishSamplingResult,
@@ -40,6 +39,8 @@ import {
 } from "@spinejit/spine-sdk/host";
 import { Type } from "typebox";
 
+import { PI_SPINE_CONFIG } from "./config.js";
+import { BUDGET_FLAG, PiSpawnBudget, PI_SPAWN_MIN_TASKS, PI_SPAWN_MAX_TASKS, type PiSpawnLimits } from "./spawn-budget.js";
 import { watchParent } from "./parent-watch.js";
 import type { ContextItem, SpawnArrival, SpawnTask, SpineProjection } from "@spinejit/spine-sdk";
 import {
@@ -207,6 +208,8 @@ export interface CreatePiExtensionOptions {
    * is blocked, and no child runs again after a restart. Saved trees still open.
    */
   enableSpawn?: boolean;
+  /** Shared process-tree limits, inherited by children. */
+  spawnLimits?: Partial<PiSpawnLimits>;
   runtimeFactory?: PiExtensionRuntimeFactory;
   childInvocation?: PiChildInvocationFactory;
   onSessionReady?: (info: {
@@ -245,6 +248,8 @@ interface ActivePiSession {
   lifecycle: PiSamplingLifecycle;
   runtime: NodeSpineRuntime;
   children: SpawnChildren;
+  arrivalBuffer: Map<string, SpawnArrival>;
+  arrivalOrder: string[];
   latestContext: PublishedContext;
   branch: LivePiBranch;
   bindings: PiSourceBindings;
@@ -252,6 +257,8 @@ interface ActivePiSession {
 
 interface MutableSessionSlot {
   readonly spawnEnabled: boolean;
+  budget?: PiSpawnBudget;
+  reserved?: string[];
   mode: PiSpineMode | undefined;
   current: ActivePiSession | null;
   initialization: Promise<ActivePiSession> | null;
@@ -305,7 +312,7 @@ function activatePiExtension(
   // registered its synchronous mode responder. Load order cannot select mode.
   const compactionOwnerEvent = "pi:compaction-owner:v1";
   const spawnEnabled = options.enableSpawn !== false;
-  const configToml = spawnEnabled ? loadSpineConfigToml() : withoutSpawnGuidance(loadSpineConfigToml());
+  const configToml = spawnEnabled ? PI_SPINE_CONFIG : withoutSpawnGuidance(PI_SPINE_CONFIG);
   const runtimeFactory = options.runtimeFactory ?? {
     create: (thread: string) => createNodeSpineRuntime({
       thread,
@@ -314,6 +321,7 @@ function activatePiExtension(
     }),
   };
 
+  pi.registerFlag(BUDGET_FLAG, { description: "Inherited Spine Spawn tree reservation", type: "string" });
   pi.registerFlag(CHILD_FLAG, {
     description: "Run as a Spine Spawn child",
     type: "boolean",
@@ -343,6 +351,10 @@ function activatePiExtension(
   registerSpineTools(pi, slot, configToml);
   const modes = new Map<string, PiSpineMode>();
   pi.on("session_start", (_event, ctx) => {
+    const inheritedBudget = pi.getFlag(BUDGET_FLAG);
+    slot.budget ??= typeof inheritedBudget === "string" && inheritedBudget.length > 0
+      ? PiSpawnBudget.inherit(inheritedBudget)
+      : PiSpawnBudget.root(pi.getFlag(CHILD_FLAG) === true ? { ...options.spawnLimits, maxDepth: 0 } : options.spawnLimits);
     const sessionId = ctx.sessionManager.getSessionId();
     const mode = modes.get(sessionId) ?? queryPiSpineMode(pi, ctx);
     modes.set(sessionId, mode);
@@ -391,7 +403,7 @@ function activatePiExtension(
 
 /** The shared prompt names spine_spawn in one clause; what is left asks for serial work. */
 function withoutSpawnGuidance(configToml: string): string {
-  return configToml.replace("use spine_spawn when enabled; otherwise process them", "process them");
+  return configToml.replace("**USE** `spine_spawn` when enabled; otherwise **PROCESS THEM SEQUENTIALLY**", "**PROCESS THEM SEQUENTIALLY**");
 }
 
 function registerSpineTools(
@@ -405,6 +417,7 @@ function registerSpineTools(
     if (!isSpineToolName(name)) throw new Error(`unknown Spine tool ${name}`);
     if (name === "spine_spawn") {
       if (!slot.spawnEnabled) continue;
+      const schema = tool.parameters as unknown as { properties: Record<string, Record<string, unknown>> };
       // The tool only acknowledges: the Spawn is staged at tool_call, and the
       // children start after this turn commits their births (turn_end).
       pi.registerTool({
@@ -412,13 +425,13 @@ function registerSpineTools(
         exposure,
         label: tool.label,
         description: tool.description,
-        parameters: tool.parameters,
+        parameters: Type.Unsafe({ ...tool.parameters, properties: { ...schema.properties, tasks: { ...schema.properties.tasks, minItems: PI_SPAWN_MIN_TASKS, maxItems: PI_SPAWN_MAX_TASKS } } }),
         executionMode: "sequential",
         async execute(_toolCallId, params) {
           const input = params as unknown as Record<string, unknown>;
           const tasks = decodeSpawnTasks(input);
           return {
-            content: [{ type: "text", text: admittedToolResult(slot, name, input) }],
+            content: [{ type: "text", text: `Spine Spawn accepted ${tasks.length} tasks. This continuation waits for all results before resuming.` }],
             details: spawnAcceptedDetails(tasks),
           };
         },
@@ -534,6 +547,7 @@ function releaseSession(slot: MutableSessionSlot): void {
   slot.generation += 1;
   takePendingCompaction(slot);
   slot.samplingLeaf = null;
+  void releaseReservation(slot).catch(error => console.error("Spine Spawn reservation cleanup failed", error));
   disposeCurrent(slot);
   slot.initialization = null;
   slot.treeDisplay.reset();
@@ -562,6 +576,8 @@ function registerLifecycleHandlers(
         initializeSession(pi, slot, ctx, runtimeFactory, compactionMode, onSessionReady));
       if (!session || session !== slot.current) return;
       await recoverChildren(pi, ctx, slot, session, compactionMode, childInvocation);
+      await joinChildren(session, ctx.signal);
+      for (const arrival of drainArrivals(session)) deliverArrival(pi, slot, session, arrival, false);
       if (session === slot.current) renderSpineTree(ctx, slot, session);
     });
   }
@@ -628,6 +644,9 @@ function registerLifecycleHandlers(
       const { messages, unfolded } = materializeFromBranch(session.latestContext, session.bindings, branch, event);
       if (unfolded && !slot.unfolded) {
         const notice = `Spine sent a request without folding it: ${unfolded} Load Spine before the extension that did this.`;
+        pi.appendEntry("spine.fold_degraded.v1", {
+          schema: "spine.fold_degraded/v1", reason: unfolded, sessionId: ctx.sessionManager.getSessionId(),
+        });
         if (ctx.hasUI) ctx.ui.notify(notice, "warning");
         else console.error(notice);
       }
@@ -657,7 +676,10 @@ function registerLifecycleHandlers(
       undeliveredBirths(unarrivedBirths(latestContext.projection), slot.current.branch.read().sources),
       event.aborted,
     );
-    if (event.aborted) return;
+    if (event.aborted) {
+      for (const arrival of drainArrivals(slot.current)) deliverArrival(pi, slot, slot.current, arrival, false);
+      return;
+    }
     // Without a UI (print mode, Spawn children) Pi exits once the agent settles.
     // Hold it until a running child arrives; that arrival starts the next turn.
     if (!ctx.hasUI) await children.next();
@@ -681,6 +703,14 @@ function registerLifecycleHandlers(
     try {
       const admission = controlToolAdmission(slot, ctx, event.toolName, event.input);
       if (admission !== undefined) return admission;
+      if (event.toolName === "spine_spawn") {
+        if (slot.reserved !== undefined) return { block: true, reason: "Only one Spine Spawn batch per response." };
+        try {
+          slot.reserved = slot.budget!.reserve(decodeSpawnTasks(event.input).length);
+        } catch (cause) {
+          return { block: true, reason: (cause instanceof Error ? cause.message : String(cause)) + " Use sequential Spine branches." };
+        }
+      }
       await (await requireSession(slot)).lifecycle.registerToolCall(
         event.toolCallId,
         event.toolName,
@@ -688,6 +718,7 @@ function registerLifecycleHandlers(
       );
       return undefined;
     } catch (cause) {
+      if (event.toolName === "spine_spawn") await releaseReservation(slot);
       if (cause instanceof PiSpineToolLimitError) {
         return { block: true, reason: cause.message };
       }
@@ -710,6 +741,7 @@ function registerLifecycleHandlers(
   pi.on("turn_end", async (event, ctx) => {
     if (slot.mode !== "sdk") return;
     const boundary = { hook: "turn_end", stage: "finish_sampling" };
+    let arrivals: SpawnArrival[] = [];
     await guardHook(pi, slot, ctx, boundary, async () => {
       const session = await requireSession(slot);
       if (session !== slot.current) return;
@@ -717,7 +749,7 @@ function registerLifecycleHandlers(
         message: event.message as PiAgentMessage,
         aborted: ctx.signal?.aborted === true,
       });
-      if (session !== slot.current || commit === null || commit.type !== "committed") return;
+      if (session !== slot.current || commit === null || commit.type !== "committed") { await releaseReservation(slot); return; }
       boundary.stage = "launch_children";
       launchChildren(pi, ctx, slot, session, commit.projection, getCompactionMode(), childInvocation);
       const commitInfo = {
@@ -772,7 +804,20 @@ function registerLifecycleHandlers(
       await onSamplingCommit?.(commitInfo);
       boundary.stage = "render_tree";
       renderSpineTree(ctx, slot, await requireSession(slot));
+      boundary.stage = "fork_join";
+      await joinChildren(session, ctx.signal);
+      if (slot.current === session) arrivals = drainArrivals(session);
     });
+    if (arrivals.length === 0) return;
+    // The real Pi turn boundary persists the entire ordered result set before the next sampling.
+    return {
+      entries: arrivals.map((arrival) => {
+        const message = arrivalMessage(arrival);
+        return { type: "custom_message" as const, customType: message.customType,
+          content: message.content as string, display: true, details: message.details };
+      }),
+      continue: ctx.signal?.aborted !== true,
+    };
   });
 
   pi.on(
@@ -1396,7 +1441,11 @@ async function initializeSession(
         contextReady: true,
       }),
       runtime,
-      children: new SpawnChildren((arrival, wake) => deliverArrival(pi, slot, active, arrival, wake)),
+      children: new SpawnChildren((arrival) => {
+        active.arrivalBuffer.set(arrival.producer.join("."), arrival);
+      }),
+      arrivalBuffer: new Map(),
+      arrivalOrder: [],
       latestContext: initialContext,
       branch: live,
       bindings: recovered.bindings,
@@ -1443,6 +1492,7 @@ async function executePiChild(
   sessionIds: Map<number, string>,
   compactionMode: PiCompactionOwnership,
   childInvocation?: PiChildInvocationFactory,
+  budgetFlag?: string,
 ): Promise<SpawnChildTerminal> {
   const producer = child.producer.join(".");
   const destPath = childSessionPath(scope, birth, child.attempt);
@@ -1526,6 +1576,7 @@ async function executePiChild(
       ...extraExtensionPaths.flatMap((path) => ["--extension", path]),
       `--${CHILD_FLAG}=true`,
       `--${PARENT_PID_FLAG}=${process.pid}`,
+      ...(budgetFlag === undefined ? [] : [budgetFlag]),
       ...childCompactionArgs,
       // The child runs with exactly the parent's active tools.
       ...(tools.length === 0 ? ["--no-tools"] : ["--tools", tools.join(",")]),
@@ -1589,6 +1640,33 @@ function childScope(ctx: ExtensionContext): ChildSessionScope {
   };
 }
 
+async function releaseReservation(slot: MutableSessionSlot): Promise<void> {
+  const slots = slot.reserved;
+  delete slot.reserved;
+  if (slots) await slot.budget!.release(slots);
+}
+
+async function joinChildren(session: ActivePiSession, signal?: AbortSignal): Promise<void> {
+  const abort = () => session.children.stop();
+  signal?.addEventListener("abort", abort, { once: true });
+  try {
+    if (signal?.aborted) abort();
+    while (session.children.running > 0) await session.children.next();
+  } finally {
+    signal?.removeEventListener("abort", abort);
+  }
+}
+
+function drainArrivals(session: ActivePiSession): SpawnArrival[] {
+  const results = session.arrivalOrder.flatMap(key => {
+    const result = session.arrivalBuffer.get(key);
+    if (!result) return [];
+    session.arrivalBuffer.delete(key);
+    return [result];
+  });
+  return results;
+}
+
 function birthsToStart(session: ActivePiSession, projection: SpineProjection) {
   const pending = unarrivedBirths(projection);
   if (pending.length === 0) return [];
@@ -1606,7 +1684,13 @@ function launchChildren(
   childInvocation?: PiChildInvocationFactory,
 ): void {
   const births = birthsToStart(session, projection);
-  if (births.length === 0) return;
+  const reserved = slot.reserved;
+  delete slot.reserved;
+  const budget = slot.budget!;
+  if (births.length === 0) { if (reserved) void budget.release(reserved).catch(error => console.error("Spine Spawn slot release failed", error)); return; }
+  if (!reserved || reserved.length !== births.length) throw new Error("Spine Spawn committed without matching reserved slots");
+  session.arrivalOrder = births.map(birth => birth.producer.join("."));
+  const slots = new Map(session.arrivalOrder.map((key, index) => [key, reserved[index]!]));
   const leaf = slot.samplingLeaf;
   let prefix: SessionEntry[] | undefined;
   const scope = childScope(ctx);
@@ -1615,6 +1699,7 @@ function launchChildren(
   session.children.launch(births, (birth, peers, signal) => {
     const ref = refs.get(birth.producer.join("."))!;
     const sessionIds = new Map<number, string>();
+    const reservation = slots.get(birth.producer.join("."))!;
     return runSpawnChild({
       producer: birth.producer,
       task: birth.task,
@@ -1624,10 +1709,10 @@ function launchChildren(
         execute(task, child) {
           prefix ??= leaf === null ? [] : ctx.sessionManager.getBranch(leaf);
           if (leaf !== null && prefix.at(-1)?.id !== leaf) throw new Error("Pi Spawn birth context is unavailable");
-          return executePiChild(pi, ctx, scope, ref, prefix, peers, task, child, sessionIds, compactionMode, childInvocation);
+          return executePiChild(pi, ctx, scope, ref, prefix, peers, task, child, sessionIds, compactionMode, childInvocation, budget.childFlag(reservation));
         },
       },
-    });
+    }).finally(() => budget.release([reservation]));
   });
 }
 
@@ -1647,39 +1732,20 @@ async function recoverChildren(
   const births = birthsToStart(session, session.latestContext.projection);
   if (births.length === 0) return;
   const scope = childScope(ctx);
-  // With Spawn disabled a failed child is abandoned: Continue would run it again.
-  const recovery = slot.spawnEnabled ? spawnRecoveryPolicy(ctx, pi) : undefined;
+  session.arrivalOrder = births.map(birth => birth.producer.join("."));
   for (const birth of births) {
     const latest = await latestChildSession(scope, birth);
-    const sessionIds = new Map<number, string>();
-    let ran = false;
-    session.children.start(birth, (signal) => runSpawnChild({
-      producer: birth.producer,
-      task: birth.task,
-      signal,
-      ...(recovery === undefined ? {} : { recovery }),
-      executor: {
-        async execute(task, child) {
-          if (child.mode === "initial") {
-            const terminal: SpawnChildTerminal = (latest === null ? null : readChildState(latest.path).terminal) ??
-              { outcome: "aborted", diagnostic: "the parent session restarted before this child returned" };
-            // The birth prefix is not kept outside the child session, so a restarted child can only be continued.
-            return {
-              ...terminal,
-              recovery: latest === null
-                ? { continueable: false, retryable: false, reason: "no child session was saved" }
-                : { continueable: true, retryable: false },
-            };
-          }
-          // Continue is offered only for a saved session.
-          ran = true;
-          return executePiChild(pi, ctx, scope, birth, null, [], task, {
-            ...child,
-            attempt: latest!.attempt + child.attempt,
-          }, sessionIds, compactionMode, childInvocation);
-        },
-      },
-    }), () => ran);
+    session.children.start(birth, async () => {
+      try {
+        const terminal = latest === null ? null : readChildState(latest.path).terminal;
+        return {
+          producer: birth.producer,
+          ...(terminal ?? { outcome: "aborted" as const, diagnostic: "the parent session restarted before this child returned; inspect existing effects before retrying" }),
+        };
+      } catch (cause) {
+        return { producer: birth.producer, outcome: "errored", diagnostic: cause instanceof Error ? cause.message : String(cause) };
+      }
+    }, () => false);
   }
 }
 
