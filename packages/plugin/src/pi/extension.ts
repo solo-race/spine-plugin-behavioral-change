@@ -2142,9 +2142,15 @@ function reconcileReceipt(
     : `${receipt.toolName} failed. The current node is still ${session.latestContext.projection.cursor.join(".")}.`;
   message.isError = true;
   // Pi normalizes null or omitted content only after all message_end handlers.
-  message.content = (message.content ?? []).map(part => part.type === "text" && part.text.includes(receipt.text)
-    ? { ...part, text: part.text.replaceAll(receipt.text, failure) }
-    : part);
+  const content = message.content ?? [];
+  // Native serializers join text blocks with newlines. Only collapse an exact receipt.
+  const splitReceipt = content.length > 1 && content.every(part => part.type === "text") &&
+    content.map(part => part.text).join("\n") === receipt.text;
+  message.content = splitReceipt
+    ? [{ type: "text", text: failure }]
+    : content.map(part => part.type === "text" && part.text.includes(receipt.text)
+      ? { ...part, text: part.text.replaceAll(receipt.text, failure) }
+      : part);
   if (spawn && isRecord(message.details) && message.details.schema === "spine.spawn.accepted/v1") {
     const { schema: _schema, tasks: _tasks, ...diagnostics } = message.details;
     if (Object.keys(diagnostics).length) message.details = diagnostics;

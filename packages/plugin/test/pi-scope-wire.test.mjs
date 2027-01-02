@@ -479,10 +479,15 @@ for (const model of [flash, reasoning]) {
   for (const [outcome, override] of [
     ["success", undefined],
     ["error flag only", { isError: true }],
+    ["split error", { isError: true }],
     ["custom error", { isError: true, content: [{ type: "text", text: "move denied by fixture" }] }],
   ]) test(`Pi AgentSession: Next receipt on ${model.id} agrees with the commit across replay (${outcome})`, async t => {
     const first = await fixture(t, model, {}, undefined, pi => {
-      pi.on("tool_result", e => e.toolCallId === "move" ? override : undefined);
+      pi.on("tool_result", e => {
+        if (e.toolCallId !== "move") return;
+        if (outcome !== "split error") return override;
+        return { ...override, content: e.content[0].text.split("\n").map(text => ({ type: "text", text })) };
+      });
     });
     const next = id => assistant(call(id, "spine_next", { goal: "B", memory: "A-unique" }));
     const done = fauxAssistantMessage("pause");
