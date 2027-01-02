@@ -66,7 +66,7 @@ function fixture(t, { inactive = false, fault = false, failStage = false } = {})
   }
   t.after(() => emit("session_shutdown"));
   return {
-    emit, tools, entries, commands,
+    emit, tools, entries, commands, ctx,
     get aborts() { return aborts; }, get runtimeCreations() { return runtimeCreations; },
     faults() { return entries.filter(entry => entry.customType === "spine.fault.v1"); },
     async call(name, input = INPUTS[name], mutate) {
@@ -85,6 +85,7 @@ function fixture(t, { inactive = false, fault = false, failStage = false } = {})
           await emit("tool_result", { toolCallId: toolCall.id, isError });
         },
       });
+      await emit("tool_execution_end", { toolName: name, toolCallId: toolCall.id, result: result.result, isError: result.isError });
       return { ...result, admission, reached };
     },
   };
@@ -282,6 +283,7 @@ test("Pi control admission: a later veto returns the whole batch reservation bef
       content: [{type: "toolCall", id, name, arguments: input}]};
     await f.emit("message_end", {message});
     assert.equal(await f.emit("tool_call", {toolName: name, toolCallId: id, input}), undefined);
+    await f.emit("tool_execution_end", {toolName: name, toolCallId: id, isError: true});
     await f.emit("message_end", {message: {role: "toolResult", toolCallId: id, toolName: name,
       isError: true, content: [{type: "text", text: "blocked"}], timestamp: 2}});
     await f.emit("turn_end", {message});
@@ -291,6 +293,35 @@ test("Pi control admission: a later veto returns the whole batch reservation bef
     assert.equal(f.aborts, 0);
   }
 });
+
+for (const name of ["spine_open", "spine_spawn"]) {
+  test(`Pi control admission: abort after ${name} returns cancels the sampling but only rolls back Spawn`, async t => {
+    const { PiSpawnBudget } = await import(new URL("spawn-budget.js", dist));
+    const release = t.mock.method(PiSpawnBudget.prototype, "release");
+    const f = fixture(t);
+    await f.emit("session_start");
+    await f.emit("context");
+    const input = INPUTS[name], id = "move";
+    const message = {role: "assistant", timestamp: 1, stopReason: "toolUse",
+      content: [{type: "toolCall", id, name, arguments: input}]};
+    await f.emit("message_end", {message});
+    const call = { toolName: name, toolCallId: id, input };
+    assert.equal(await f.emit("tool_call", call), undefined);
+    const result = await f.tools.get(name).execute(id, input);
+    f.ctx.signal = AbortSignal.abort();
+    await f.emit("tool_execution_end", { ...call, result, isError: false });
+    assert.deepEqual(f.commands.filter(c => c.type === "finish_execution"),
+      [{ type: "finish_execution", key: id, succeeded: name === "spine_open" }]);
+    assert.equal(release.mock.callCount(), name === "spine_spawn" ? 1 : 0);
+    await f.emit("message_end", {message: {role: "toolResult", toolCallId: id, toolName: name,
+      ...result, isError: false, timestamp: 2}});
+    assert.deepEqual(await f.emit("tool_call", { ...call, toolCallId: "late" }),
+      { block: true, reason: "Spine sampling cancelled." });
+    await f.emit("turn_end", {message});
+    assert.equal(f.commands.find(c => c.type === "prepare_finish").terminal, "cancelled");
+    assert.equal(f.aborts, 0);
+  });
+}
 
 test("Pi control admission: the complete assignment fits argv, but embedded NUL cannot travel", async t => {
   const { PiSpawnBudget } = await import(new URL("spawn-budget.js", dist));

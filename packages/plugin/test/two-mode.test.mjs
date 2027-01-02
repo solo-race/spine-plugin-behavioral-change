@@ -57,7 +57,7 @@ for (const order of ["l1-first", "sdk-first"]) {
     assert.deepEqual(await f.emit("context", {messages}), {});
     assert.equal(await f.emit("context_with_system", {messages}), undefined);
     assert.equal(await f.emit("session_before_compact"), undefined);
-    for (const name of ["session_tree", "message_end", "before_provider_request", "tool_call", "tool_result", "turn_end", "session_compact"]) await f.emit(name);
+    for (const name of ["session_tree", "message_end", "before_provider_request", "tool_call", "tool_result", "tool_execution_end", "turn_end", "session_compact"]) await f.emit(name);
     await f.emit("before_agent_start", {systemPromptOptions: options});
     assert.equal(options.appendSystemPrompt, "unchanged");
     let offers = 0;

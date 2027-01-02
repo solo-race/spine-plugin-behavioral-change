@@ -47,8 +47,10 @@ continuing with only the tail of the conversation. RPC callers can observe `spin
 Spine controls are model-only, not callable via `ctx.executeTool` or CodeMode.
 Open and Next can accompany ordinary tools for the destination scope. Close
 must be the only call. Use one Spawn batch with distinct trimmed summaries,
-never alongside Open, Next or Close. A child at the process depth limit still
-has sequential branches; temporary slot pressure does not hide Spawn.
+never alongside Open, Next or Close. Children inherit the history before the
+Spawn response, so only the parent sees results of ordinary tools called in
+that response. A child at the process depth limit still has sequential branches;
+temporary slot pressure does not hide Spawn.
 
 ## Turning Spawn off
 
@@ -214,21 +216,25 @@ node descriptors, memory, births and arrivals are Pi custom messages, which Pi
 sends to every provider as user messages in place; kept replies are assistant
 messages. None of them is a system message, so no provider moves them into the
 initial system content. Open/Next results confirm the opened node without
-adding a user turn. Existing receipts are never rewritten.
+adding a user turn. Stored receipts are never rewritten.
 
 The current task has one `spine.scope` system section, not a copy for every
 ancestor. Pi can render it before the entire opening response or fold it into
 the leading system prompt, depending on provider capabilities. If the opening
 is missing or ambiguous, only the structural state and rules go in the leading
 prompt. At the parent process's root the section is absent. A child at its
-inherited cursor gets assignment rules, not the assignment text. Pi 1.1
-discards system sections when an extension forces the entire system prompt;
-on that path new Open/Next results retain the node instructions.
+inherited cursor gets assignment rules, not the assignment text.
+
+Pi 1.1 discards system sections when an extension forces the entire system
+prompt. On those requests Spine puts the rules in the current task's Open/Next
+receipt instead. If the prompt mode changes, Spine adjusts only the request
+copy of the matching receipt, without restoring a removed or edited goal.
 
 A just-closed task immediately loses its current-scope role. Its conversation
 still shows as it was until a model response after it completes; the
 request after that has it folded. A response that failed or was cancelled, such
-as one Pi retries, folds nothing. Switching the scope can change a cached
+as one Pi retries, folds nothing. Cancelling a turn does not undo an Open,
+Next or Close that Pi already confirmed. Switching the scope can change a cached
 prefix even before folding. A folded node starts with
 its descriptor, now `status="closed"` (its id and goal), then shows the user
 messages, replies and arrivals it keeps in the order they came, then its

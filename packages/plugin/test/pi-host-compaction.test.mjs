@@ -199,7 +199,9 @@ function createHarness(sessionId = "host-compact-session", { ids = true } = {}) 
       });
       if (c.refused) {
         assert.equal(admission?.block, true);
-        await recordMessageEnd({ ...toolResult(c.id, c.name, admission.reason, Date.now()), isError: true });
+        const result = { ...toolResult(c.id, c.name, admission.reason, Date.now()), isError: true };
+        await emit("tool_execution_end", { type: "tool_execution_end", toolCallId: c.id, toolName: c.name, result, isError: true });
+        await recordMessageEnd(result);
         continue;
       }
       assert.equal(admission?.block, undefined, `unexpected block: ${JSON.stringify(admission)}`);
@@ -216,6 +218,7 @@ function createHarness(sessionId = "host-compact-session", { ids = true } = {}) 
         details: {},
         isError: false,
       });
+      await emit("tool_execution_end", { type: "tool_execution_end", toolCallId: c.id, toolName: c.name, result: tr, isError: false });
       await recordMessageEnd(tr);
       toolResults.push(tr);
     }
@@ -2188,6 +2191,7 @@ async function runSpawnAndCaptureExec({
     await h.emit("tool_call", { type: "tool_call", toolCallId: "o1", toolName: "spine_open", input: { goal: "branch" } });
     const openRes = await h.tools.get("spine_open").execute("o1", { goal: "branch" }, undefined, undefined, h.ctx);
     await h.emit("tool_result", { type: "tool_result", toolCallId: "o1", toolName: "spine_open", input: { goal: "branch" }, ...openRes, isError: false });
+    await h.emit("tool_execution_end", { type: "tool_execution_end", toolCallId: "o1", toolName: "spine_open", result: openRes, isError: false });
     await h.recordMessageEnd(toolResult("o1", "spine_open", openRes.content[0].text, 3));
     await h.emit("turn_end", { type: "turn_end", turnIndex: 0, message: openCall, toolResults: [] });
 
@@ -2203,6 +2207,7 @@ async function runSpawnAndCaptureExec({
     await h.emit("tool_call", { type: "tool_call", toolCallId: "s1", toolName: "spine_spawn", input: spawnInput });
     const spawnRes = await h.tools.get("spine_spawn").execute("s1", spawnInput, undefined, undefined, h.ctx);
     await h.emit("tool_result", { type: "tool_result", toolCallId: "s1", toolName: "spine_spawn", input: spawnInput, ...spawnRes, isError: false });
+    await h.emit("tool_execution_end", { type: "tool_execution_end", toolCallId: "s1", toolName: "spine_spawn", result: spawnRes, isError: false });
     await h.recordMessageEnd(toolResult("s1", "spine_spawn", spawnRes.content[0].text, 5));
     const joined = await h.emit("turn_end", { type: "turn_end", turnIndex: 1, message: spawnCall, toolResults: [] });
     for (const entry of joined?.entries ?? []) sent.push([entry, { deliverAs: "boundary", triggerTurn: joined.continue }]);

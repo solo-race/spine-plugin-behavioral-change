@@ -295,7 +295,7 @@ export class PiSamplingLifecycle {
             `Pi turn ended with unfinished Spine executions: ${[...this.#executions].join(", ")}`,
           );
         }
-        // Pi may skip afterToolCall on immediate abort after register. Drain like
+        // Pi may skip tool_execution_end on immediate abort after register. Drain like
         // Codex ExecutionGuard Drop: fail leftover executions, then cancel sampling.
         for (const key of [...this.#executions]) {
           await this.#adapter.finishExecution(key, false);

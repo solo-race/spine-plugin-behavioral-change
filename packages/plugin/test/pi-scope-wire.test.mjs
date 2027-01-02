@@ -195,6 +195,83 @@ for (const model of [flash, reasoning]) {
   });
 }
 
+for (const modes of [[false, true, false], [true, false, true]]) {
+  const order = modes.map(forced => forced ? "forced" : "normal").join(" → ");
+  test(`Pi AgentSession: an open task keeps its rules across ${order} requests`, async t => {
+    let turn = 0;
+    const { run, sessionManager } = await fixture(t, reasoning, {}, undefined, pi => {
+      pi.on("before_agent_start", event => {
+        if (modes[turn++]) return { systemPrompt: event.systemPrompt + "\nforced for this turn" };
+      });
+    });
+    const done = fauxAssistantMessage("pause");
+    const [, first] = await run([assistant(call("open", "spine_open", { goal: parent })), done]);
+    const receipt = () => sessionManager.getBranch().find(e => e.message?.toolCallId === "open").message;
+    const original = structuredClone(receipt());
+    const switched = await run([assistant(probe("ordinary")), done]);
+    const restored = await run([done]);
+    assert.equal(switched.length, 2);
+    assert.equal(restored.length, 1);
+    assert.deepEqual(receipt(), original);
+    const rules = /This is the current branch\./g;
+    assert.equal(original.content[0].text.match(rules)?.length ?? 0, modes[0] ? 1 : 0);
+    for (const [i, requests] of [[first], switched, restored].entries()) {
+      for (const request of requests) {
+        const { input } = await serialize(reasoning, request);
+        checkPairs(input);
+        const wire = JSON.stringify(input);
+        const instructions = input.filter(m => m.role === "developer").map(m => m.content).join("\n");
+        assert.match(wire, /PARENT_scope/);
+        assert.equal(instructions.includes("forced for this turn"), modes[i]);
+        assert.equal(instructions.match(/<spine_instruction>/g)?.length, 1);
+        assert.equal(instructions.includes("<spine_scope "), !modes[i]);
+        assert.equal(wire.match(rules)?.length, 1, `turn ${i}`);
+      }
+    }
+  });
+}
+
+test("Pi forced scope: supplement only the current Next receipt, never restore an edited goal", async t => {
+  let forced = false, redact = false;
+  const { run } = await fixture(t, reasoning, {}, undefined, pi => {
+    pi.on("before_agent_start", event => forced ? { systemPrompt: event.systemPrompt } : undefined);
+    pi.on("tool_call", ({ toolCallId }) => toolCallId === "denied" ? { block: true, reason: "denied" } : undefined);
+    // Even a veto can look successful in the transcript. Both calls name the same goal.
+    pi.on("message_end", ({ message }) => {
+      if (message.role === "toolResult" && message.toolCallId === "denied") {
+        return { message: { ...message, isError: false } };
+      }
+    });
+    pi.on("context_with_system", ({ messages }) => {
+      if (!redact) return;
+      for (const m of messages) {
+        if (m.role === "assistant") for (const part of m.content) {
+          if (part.name === "spine_next" || part.id === "denied") part.arguments.goal = "edited";
+        }
+        if (m.role === "toolResult" && m.toolName === "spine_next") m.content[0].text = "edited receipt";
+      }
+    });
+  });
+  const done = fauxAssistantMessage("pause");
+  await run([
+    assistant(call("reused", "spine_open", { goal: "ancestor" })),
+    assistant(call("open", "spine_open", { goal: "task" })),
+    assistant(probe("before"), call("denied", "spine_open", { goal: "next_goal" }),
+      call("reused", "spine_next", { memory: "result", goal: "next_goal" })), done,
+  ]);
+  forced = true;
+  const { input } = await serialize(reasoning, (await run([done]))[0]);
+  checkPairs(input);
+  const results = input.filter(m => m.type === "function_call_output" && m.call_id === "reused");
+  assert.equal(results.length, 2);
+  assert.doesNotMatch(JSON.stringify(results[0]), /This is the current branch/);
+  assert.match(JSON.stringify(results[1]), /This is the current branch/);
+  redact = true;
+  const edited = await serialize(reasoning, (await run([done]))[0]);
+  assert.doesNotMatch(JSON.stringify(edited.input), /next_goal/);
+  assert.match(JSON.stringify(edited.input), /edited receipt/);
+});
+
 test("a replacement group with only the old call id cannot anchor a request scope", async t => {
   for (const name of ["probe", "spine_open"]) {
     const { run } = await fixture(t, reasoning, {}, undefined, pi => {

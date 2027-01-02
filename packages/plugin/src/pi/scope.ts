@@ -1,7 +1,8 @@
 import { isDeepStrictEqual } from "node:util";
 import type { ContextEvent } from "@earendil-works/pi-coding-agent";
-import type { SpineProjection } from "@spinejit/spine-sdk";
-import type { MaterializedPiContextCell, PiAgentMessage } from "./messages.js";
+import type { NodeSnapshot, SpineProjection } from "@spinejit/spine-sdk";
+import { spineNodeText } from "@spinejit/spine-sdk/host";
+import type { MaterializedPiContextCell, PiAgentMessage, PiToolCall } from "./messages.js";
 import type { PiReplaySource } from "./recovery.js";
 
 type Messages = ContextEvent["messages"];
@@ -10,17 +11,20 @@ const SECTION = "spine.scope";
 export interface ScopeAnchor {
   readonly id: string;
   readonly message: PiAgentMessage;
+  readonly call: Pick<PiToolCall, "id" | "name">;
 }
 
 /**
  * Keep the source link across Pi's two context phases, not on the message or
  * in the archive. Node.start is the boundary of the entire creating response,
- * even for Next and for a provider that reuses a call id.
+ * even for Next and for a provider that reuses a call id. The commit
+ * distinguishes the winner from a vetoed call with the same goal.
  */
 export function scopeAnchor(
   projection: SpineProjection,
   sources: readonly PiReplaySource[],
   cells: readonly MaterializedPiContextCell[],
+  calls: ReadonlyMap<string, PiToolCall | undefined>,
   canAnchor?: (entryId: string) => boolean,
 ): ScopeAnchor | undefined {
   const id = projection.cursor.join(".");
@@ -29,8 +33,10 @@ export function scopeAnchor(
   const source = sources.find(s => s.boundary === node.start);
   if (!source?.entryId || source.message.role !== "assistant") return;
   if (canAnchor && !canAnchor(source.entryId)) return;
+  const call = calls.get(source.entryId);
+  if (call?.name !== "spine_open" && call?.name !== "spine_next") return;
   const cell = cells.find(({ origin }) => origin.type === "entry" && origin.entryId === source.entryId);
-  if (cell?.message.role === "assistant") return { id, message: cell.message };
+  if (cell?.message.role === "assistant") return { id, message: cell.message, call: { id: call.id, name: call.name } };
 }
 
 function position(messages: Messages, anchor: ScopeAnchor | undefined, id: string): number {
@@ -66,6 +72,29 @@ function withoutScope(messages: Messages): Messages {
   });
 }
 
+/** Pi discards all system sections on forced requests. Switch the rules
+ * between the section and the current task's request-only receipt copy.
+ * Match only an intact descriptor within the anchored call/result group. */
+function projectReceipt(
+  messages: Messages, at: number, call: ScopeAnchor["call"], node: NodeSnapshot, prompt: string, forced: boolean,
+): void {
+  if (!node.summary || !prompt) return;
+  for (let i = at + 1; i < messages.length; i++) {
+    const result = messages[i]!;
+    if (result.role === "system") continue;
+    if (result.role !== "toolResult") break;
+    if (result.toolCallId !== call.id || result.toolName !== call.name) continue;
+    const [part] = result.content;
+    if (result.isError !== false || result.content.length !== 1 || part?.type !== "text") return;
+    const from = spineNodeText(node.id, node.summary, "Opened", forced ? "" : prompt);
+    if (!part.text.endsWith(from)) return;
+    const to = spineNodeText(node.id, node.summary, "Opened", forced ? prompt : "");
+    const text = part.text.slice(0, -from.length) + to;
+    messages[i] = { ...result, content: [{ ...part, text }] };
+    return;
+  }
+}
+
 /**
  * A request-only named section. pi-ai will either render this update in place
  * or fold it into the leading prompt, using the provider's actual capabilities.
@@ -76,6 +105,7 @@ export function projectScope(
   anchor: ScopeAnchor | undefined,
   birth: readonly number[] | undefined,
   nodePrompt: () => string,
+  forced: boolean,
 ): Messages {
   const messages = withoutScope(input);
   const id = projection.cursor.join(".");
@@ -98,13 +128,17 @@ Your assigned work is already an active scope. Do not close or replace the inher
     // The goal comes only from the committed tree. A removed, ambiguous or
     // edited opening must not bring redacted text back or elevate new text.
     const opening = messages[at];
-    const visible = opening?.role === "assistant" && opening.content.some(part =>
-      part.type === "toolCall" && (part.name === "spine_open" || part.name === "spine_next") &&
+    const call = anchor?.call;
+    const visible = call && opening?.role === "assistant" && opening.content.some(part =>
+      part.type === "toolCall" && part.id === call.id && part.name === call.name &&
       typeof part.arguments.goal === "string" && part.arguments.goal.trim() === node.summary);
+    const prompt = nodePrompt().trim();
+    if (visible) projectReceipt(messages, at, call, node, prompt, forced);
+    if (forced) return messages;
     if (!visible) at = -1;
     const goal = visible && node.summary ? ` summary="${attribute(node.summary)}"` : "";
     scope = `<spine_scope id="${id}" parent="${node.parent.join(".")}"${goal}>
-${nodePrompt().trim()}
+${prompt}
 </spine_scope>`;
   }
   // Without a reliable creation anchor, patch the leading system rather

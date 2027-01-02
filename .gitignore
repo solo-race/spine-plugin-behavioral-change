@@ -3,7 +3,7 @@
 /packages/*/node_modules/
 /packages/*/dist/
 *.tsbuildinfo
-
+/temp
 # archive: raw run artifacts (installed runtimes, logs, builds) stay local;
 # the write-ups next to them are tracked
 /archive/**/__pycache__/

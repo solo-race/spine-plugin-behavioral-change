@@ -1120,7 +1120,12 @@ async function sample(pi, ctx, calls, text) {
     const result = admission?.block
       ? { content: [{ type: "text", text: admission.reason }], details: {}, isError: true }
       : { ...(await pi.tools.get(call.name).execute(call.id, call.input, undefined, undefined, ctx.context)), isError: false };
-    await pi.emit("tool_result", { type: "tool_result", toolCallId: call.id, toolName: call.name, input: call.input, ...result }, ctx.context);
+    if (!admission?.block) {
+      await pi.emit("tool_result", { type: "tool_result", toolCallId: call.id, toolName: call.name, input: call.input, ...result }, ctx.context);
+    }
+    await pi.emit("tool_execution_end", {
+      type: "tool_execution_end", toolCallId: call.id, toolName: call.name, result, isError: result.isError,
+    }, ctx.context);
     await pi.emit("message_end", {
       type: "message_end",
       message: { role: "toolResult", toolCallId: call.id, toolName: call.name, ...result, timestamp: 3 },
@@ -1217,6 +1222,7 @@ test("Spawn acknowledges at once; children start after commit and return an orde
   assert.match(accepted.content[0].text, /accepted 2 tasks/);
   assert.equal(invocations.length, 0);
   await pi.emit("tool_result", { type: "tool_result", toolCallId: spawn.id, toolName: spawn.name, input: spawn.input, ...accepted, isError: false }, ctx.context);
+  await pi.emit("tool_execution_end", { type: "tool_execution_end", toolCallId: spawn.id, toolName: spawn.name, result: accepted, isError: false }, ctx.context);
   await pi.emit("message_end", {
     type: "message_end",
     message: { role: "toolResult", toolCallId: spawn.id, toolName: spawn.name, ...accepted, isError: false, timestamp: 3 },
@@ -2010,6 +2016,7 @@ test("WASM-backed extension completes one Pi Open sampling transaction", async (
     },
     ctx.context,
   );
+  await pi.emit("tool_execution_end", { type: "tool_execution_end", toolCallId: "open-1", toolName: "spine_open", result: openResult, isError: false }, ctx.context);
   const resultMessage = {
     role: "toolResult",
     toolCallId: "open-1",
@@ -2117,6 +2124,7 @@ test("WASM-backed extension blocks spawn mixed with open without aborting the se
     },
     ctx.context,
   );
+  await pi.emit("tool_execution_end", { type: "tool_execution_end", toolCallId: "open-1", toolName: "spine_open", result: openResult, isError: false }, ctx.context);
   const resultMessage = {
     role: "toolResult",
     toolCallId: "open-1",
@@ -3208,6 +3216,7 @@ test("after a compaction the tree widget says the earlier branches were compacte
     const out = await pi.tools.get(name).execute(id, input, undefined, undefined, ctx.context);
     const result = { role: "toolResult", toolCallId: id, toolName: name, content: out.content, details: out.details, isError: false, timestamp: 3 };
     await pi.emit("tool_result", { type: "tool_result", toolCallId: id, toolName: name, input, content: out.content, details: out.details, isError: false }, ctx.context);
+    await pi.emit("tool_execution_end", { type: "tool_execution_end", toolCallId: id, toolName: name, result: out, isError: false }, ctx.context);
     await record(result);
     await pi.emit("turn_end", { type: "turn_end", turnIndex: 0, message: call, toolResults: [result] }, ctx.context);
   };

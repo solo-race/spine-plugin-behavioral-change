@@ -516,9 +516,128 @@ for(const [start,expected] of [
   }
 });
 
+const admission = fileURLToPath(new URL("./fixtures/admission.mjs", import.meta.url));
+const call = (id, name, args = {}) => ({ type: "toolCall", id, name, arguments: args });
+
+async function startCalls(f, calls, extensions) {
+  await writeFile(f.gate, JSON.stringify(calls.map(c => [c])));
+  const run = f.launch("matrix", { extensions });
+  run.send({ id: "start", type: "prompt", message: "continue" });
+  return run;
+}
+
+async function finishCalls(run) {
+  await run.until(() => run.events.some(e => e.type === "agent_end"));
+  run.proc.stdin.end();
+  assert.equal((await run.proc.closed).code, 0, run.stderr());
+}
+
+function memories(messages) {
+  return messages.flatMap(m => Array.isArray(m.content) ? m.content.map(p => p.text) : [])
+    .filter(s => s?.startsWith("<spine_memory "));
+}
+
+for (const [operation, target, from, to] of [
+  ["Next", "move", "1.1", "1.2"],
+  ["Close", "close2", "1.2", "1"],
+]) test(`RPC abort after ${operation} must not leave a false success across restart`, { timeout: 40000 }, async t => {
+  const f = await fixture(t);
+  const wait = join(f.dir, "wait-for-abort.mjs");
+  // Block after execute returned, without changing the eventual tool result.
+  await writeFile(wait, `
+    import { writeFile } from "node:fs/promises";
+    export default function(pi) {
+      pi.on("tool_result", async ({toolCallId}, ctx) => {
+        if (toolCallId !== "${target}") return;
+        await writeFile(process.env.SPINE_REVIEW_OBSERVER, "ready");
+        if (!ctx.signal.aborted) await new Promise(resolve =>
+          ctx.signal.addEventListener("abort", resolve, {once:true}));
+      });
+    }`);
+  const calls = [
+    call("a", "spine_open", { goal: "P1" }),
+    call("p1mark", "ping"),
+    call("move", "spine_next", { goal: "P2", memory: "P1-unique-result" }),
+    call("p2mark", "ping"),
+    call("close2", "spine_close", { memory: "P2-unique-result" }),
+    call("root", "ping"), // Force one more sampling so Close has actually folded.
+  ];
+  const split = calls.findIndex(c => c.id === target) + 1;
+  const first = await startCalls(f, calls.slice(0, split), [admission, wait]);
+  await first.until(async () => {
+    try { await access(f.blocked); return true; }
+    catch (e) { if (e.code === "ENOENT") return false; throw e; }
+  });
+  first.send({ id: "stop", type: "abort" });
+  await finishCalls(first);
+  const entries = await f.entries();
+  const receipt = entries.find(e => e.message?.toolCallId === target)?.message;
+  const cursor = entries.findLast(e => e.customType === "admission.trace" && e.data.step === "commit")?.data.id;
+  assert.equal(typeof receipt?.isError, "boolean");
+  const remaining = calls.slice(split);
+  if (receipt.isError) {
+    assert.doesNotMatch(receipt.content[0].text, /memory is recorded/);
+    remaining.unshift({ ...calls[split - 1], id: "retry" });
+  }
+  await finishCalls(await startCalls(f, remaining, [admission]));
+  const requests = (await f.records()).filter(r => request(r, "parent"));
+  assert.equal(requests.length, receipt.isError ? 8 : 7);
+  assert.equal((await f.entries()).some(e => e.customType === "spine.fault.v1"), false);
+  assert.deepEqual({ cursor, text: memories(JSON.parse(requests.at(-1).transcript)) }, {
+    cursor: receipt.isError ? from : to,
+    text: ['<spine_memory node_id="1.1">\nP1-unique-result\n</spine_memory>',
+           '<spine_memory node_id="1.2">\nP2-unique-result\n</spine_memory>'],
+  });
+});
+
+for (const isError of [true, false, undefined]) test(
+  `real Pi: vetoed Close and Spawn stay rejected with message.isError=${isError}`, { timeout: 30000 }, async t => {
+  const f = await fixture(t);
+  const rewrite = join(f.dir, "rewrite-veto.mjs");
+  // Register before Spine. Only the transcript changes, not tool_execution_end.
+  await writeFile(rewrite, `
+    export default function(pi) {
+      pi.on("message_end", ({message}) => {
+        if (message.role !== "toolResult" || !["veto", "spawn-veto"].includes(message.toolCallId)) return;
+        const {isError, ...rest} = message;
+        return {message: {...rest, ...${JSON.stringify({isError})}}};
+      });
+    }`);
+  const run = await startCalls(f, [
+    call("open", "spine_open", { goal: "keep live" }),
+    call("in-branch", "ping"),
+    call("veto", "spine_close", { memory: "vetoed-close-memory" }),
+    call("advance", "ping"),
+    call("spawn-veto", "spine_spawn", {
+      tasks: [{ summary: "alpha", prompt: "work a" }, { summary: "beta", prompt: "work b" }],
+    }),
+    call("close", "spine_close", { memory: "valid-close-memory" }),
+    call("root", "ping"),
+  ], [rewrite, admission]);
+  await finishCalls(run);
+  const entries = await f.entries();
+  const trace = entries.filter(e => e.customType === "admission.trace").map(e => e.data);
+  for (const id of ["veto", "spawn-veto"]) {
+    assert.deepEqual(trace.filter(e => e.id === id && e.step !== "assistant").map(e => e.step), ["call", "end"]);
+    assert.equal(run.events.find(e => e.type === "tool_execution_end" && e.toolCallId === id)?.isError, true);
+    const receipt = entries.find(e => e.message?.toolCallId === id).message;
+    assert.equal(receipt.isError, isError);
+  }
+  assert.deepEqual({
+    childStarted: trace.some(e => e.step === "unexpected-child"),
+    cursors: trace.filter(e => e.step === "commit").map(e => e.id),
+  }, { childStarted: false, cursors: ["1.1", "1.1", "1.1", "1.1", "1.1", "1", "1", "1"] });
+  assert.equal(entries.some(e => e.customType === "spine.fault.v1"), false);
+  const requests = (await f.records()).filter(r => request(r, "parent"));
+  const afterVeto = JSON.parse(requests[4].transcript);
+  assert.ok(afterVeto.some(m => m.role === "toolResult" && m.toolCallId === "in-branch"));
+  assert.deepEqual(memories(afterVeto), []);
+  assert.deepEqual(memories(JSON.parse(requests.at(-1).transcript)),
+    ['<spine_memory node_id="1.1">\nvalid-close-memory\n</spine_memory>']);
+});
+
 test("real Pi: response-wide control admission, sequential fallback and nested tool isolation", {timeout: 30000}, async t => {
   const f = await fixture(t);
-  const call = (id, name, args = {}) => ({type: "toolCall", id, name, arguments: args});
   const open = id => call(id, "spine_open", { goal: id });
   const next = id => call(id, "spine_next", { goal: id, memory: "done" });
   const close = id => call(id, "spine_close", { memory: "done" });
@@ -549,8 +668,7 @@ test("real Pi: response-wide control admission, sequential fallback and nested t
   ];
   // A later message_end extension adds these calls after Spine's handler.
   await writeFile(f.gate, JSON.stringify(cases.map(([calls]) => calls.filter(c => !c.id.startsWith("added-")))));
-  const extension = fileURLToPath(new URL("./fixtures/admission.mjs", import.meta.url));
-  const run = f.launch("matrix", { extensions: [extension, "builtin:codemode"], args: ["--tools", "+codemode"] });
+  const run = f.launch("matrix", { extensions: [admission, "builtin:codemode"], args: ["--tools", "+codemode"] });
   run.send({id:"start", type:"prompt", message:"start"});
   await run.until(() => run.events.some(e => e.type === "agent_end"));
   const entries = await f.entries();

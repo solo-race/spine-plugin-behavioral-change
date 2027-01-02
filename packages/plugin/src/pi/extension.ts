@@ -663,14 +663,6 @@ function registerLifecycleHandlers(
       if (event.message.role === "user" || event.message.role === "custom") {
         await observePersistedPiSources(session);
       }
-      // A later extension can veto after we staged the operation. Pi skips
-      // tool_result for vetoes but emits message_end for every tool outcome,
-      // after result hooks and before preparing the next sequential call.
-      if (message.role === "toolResult" && isSpineToolName(message.toolName)) {
-        const succeeded = !message.isError && !ctx.signal?.aborted;
-        const finished = await session.lifecycle.finishToolCall(message.toolCallId, succeeded, message.toolName);
-        if (finished && !succeeded && message.toolName === "spine_spawn") await releaseReservation(slot);
-      }
       await session.lifecycle.observeMessage(message as PiAgentMessage);
     });
     if (message !== event.message) return { message };
@@ -719,7 +711,7 @@ function registerLifecycleHandlers(
       assertCurrentSession(slot, session);
       const birth = (ctx.sessionManager.getHeader?.() as { birth?: number[] } | null)?.birth;
       return { messages: projectScope(messages, session.latestContext.projection, session.scopeAnchor,
-        birth, () => session.runtime.nodePrompt()) };
+        birth, () => session.runtime.nodePrompt(), session.promptOptions?.forceSystemPrompt !== undefined) };
     } catch (cause) {
       // Pi reports a thrown hook error but proceeds with the old transcript.
       if (slot.current === null && isAbortError(slot.fault)) return;
@@ -815,6 +807,19 @@ function registerLifecycleHandlers(
       faultAndAbort(pi, slot, ctx, { hook: "tool_call", stage: "register_tool_call" }, cause);
       return { block: true, reason: "Spine lifecycle fault", terminate: true };
     }
+  });
+  // Pi emits the finalized execution outcome even for vetoes (no tool_result),
+  // before any message_end handler can replace the transcript's result.
+  pi.on("tool_execution_end", async ({ toolName, toolCallId, isError, parentToolCallId }, ctx) => {
+    if (slot.mode !== "sdk" || slot.fault !== null || parentToolCallId !== undefined || !isSpineToolName(toolName)) return;
+    await guardHook(pi, slot, ctx, { hook: "tool_execution_end", stage: "finish_tool_call" }, async () => {
+      const session = await requireSession(slot);
+      // Cancellation ends the sampling, not a confirmed Open/Next/Close.
+      // Spawn only reserved slots; its children have not started yet.
+      const succeeded = isError === false && (toolName !== "spine_spawn" || !ctx.signal?.aborted);
+      const finished = await session.lifecycle.finishToolCall(toolCallId, succeeded, toolName);
+      if (finished && !succeeded && toolName === "spine_spawn") await releaseReservation(slot);
+    });
   });
   pi.on("turn_end", async (event, ctx) => {
     if (slot.mode !== "sdk") return;
@@ -1405,7 +1410,8 @@ function foldEditedRequest(
   withoutAnyReasoning(own.map(item => item.message)).forEach((message, i) => { own[i]!.message = message; });
   own.sort((a, b) => a.after - b.after);
 
-  const cells = materializeWithEdits(publication, bindings, entries, sources, projectedMessages, new Map([...committed, ...now]))
+  const currentCalls = new Map([...committed, ...now]);
+  const cells = materializeWithEdits(publication, bindings, entries, sources, projectedMessages, currentCalls)
     .filter(({ writtenBy }) => !rewritten.has(writtenBy?.entryId ?? ""));
   // Without its entry, a source renders from Spine's own copy, which lacks the edit.
   if (cells.some(({ origin }) => origin.type === "unlinked" || (origin.type === "entry" && !projected.has(origin.entryId))) &&
@@ -1427,7 +1433,7 @@ function foldEditedRequest(
   while (next < own.length) messages.push(own[next++]!.message);
   return rewritten.size === 0 ? {
     messages, unfolded: null,
-    anchor: scopeAnchor(published.projection, sources, cells, id => canAnchor(known.findIndex(item => item.id === id))),
+    anchor: scopeAnchor(published.projection, sources, cells, currentCalls, id => canAnchor(known.findIndex(item => item.id === id))),
   } : {
     messages: withoutAnyReasoning(messages),
     unfolded: "an extension rewrote a Spine call, and Spine cannot tell which one it was.",
@@ -1480,11 +1486,12 @@ function materializeFromBranch(
       return foldEditedRequest(published, bindings, projection.entries, sources ?? [], incoming as PiAgentMessage[]);
     }
   }
-  const cells = materializeWithEdits(published, bindings, projection.entries, sources ?? [], branchMessages(projection.entries));
+  const calls = committedCalls(projection.entries);
+  const cells = materializeWithEdits(published, bindings, projection.entries, sources ?? [], branchMessages(projection.entries), calls);
   return {
     messages: cells.map(cell => cell.message),
     unfolded: null,
-    anchor: request && sources ? scopeAnchor(published.projection, sources, cells) : undefined,
+    anchor: request && sources ? scopeAnchor(published.projection, sources, cells, calls) : undefined,
   };
 }
 
@@ -2105,8 +2112,8 @@ function disposeCurrent(slot: MutableSessionSlot): void {
 function admittedToolResult(slot: MutableSessionSlot, name: SpineToolName, input: Record<string, unknown>): string {
   if (slot.current === null) throw new Error("a Spine tool ran before its session published a context");
   // AgentSession replaces ALL system messages after context_with_system
-  // when an extension forces a prompt. Only that path still needs the rules
-  // in the receipt. Never rewrite a receipt already in the transcript.
+  // when an extension forces a prompt. If the mode changes later, projectScope
+  // adjusts only the request copy, never the stored receipt.
   const prompt = slot.current.promptOptions?.forceSystemPrompt === undefined ? "" : slot.current.runtime.nodePrompt();
   return spineToolResult(slot.current.latestContext.projection, name, input, prompt);
 }

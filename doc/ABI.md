@@ -114,9 +114,10 @@ as a new user message: replaying 6 such requests 6 times each, 14 of 36 returned
 Pi normally supplies the node prompt outside the recipe, as a request-only
 system section for the committed cursor. Updating that section can change
 the provider prefix without changing the recipe, archive or fold timing.
-Pi keeps the prompt in new receipts only when a forced system prompt would
-discard the section. Older receipts remain valid; no replay logic reads the
-descriptor as a control record.
+When a forced system prompt would discard the section, Pi carries the rules
+in the current node's Open/Next receipt instead. A change of prompt mode
+adjusts only the request copy of that receipt. Older receipts remain valid;
+no replay logic reads the descriptor as a control record.
 
 A folded task node starts with its descriptor, now `Closed`: its id and goal,
 where its folded work began. It then renders what it keeps in their original

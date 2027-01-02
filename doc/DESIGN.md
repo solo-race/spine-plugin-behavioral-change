@@ -155,11 +155,14 @@ source boundary in case a later handler replaced it. If a response mixes
 transitions with Spawn or contains multiple Spawns, Spine rejects every
 Spawn before reservation.
 Close must stand alone. Open and Next may accompany ordinary tools. Pi skips
-`tool_call` on schema failure. After staging, a later veto skips both execution
-and `tool_result`, but still emits a result `message_end`. This is where Spine
-finishes the execution before the next candidate. Only confirmed failure
-frees the position; a successful transition wins. Pi exposes no trusted Plan
-state here. Task boundaries remain a model decision, not a tool-count rule.
+`tool_call` on schema failure. A later veto skips execution and `tool_result`,
+but Pi still emits `tool_execution_end`. Spine matches this event by call ID
+and tool name, after result hooks and before `message_end` can rewrite the
+transcript. Only confirmed failure frees the position for another candidate.
+Cancellation ends the sampling without undoing a successful Open, Next or
+Close. Unfinished calls fail and a cancelled Spawn releases its reservation.
+Pi exposes no trusted Plan state here. Task boundaries remain a model
+decision, not a tool-count rule.
 
 Branch policy groups reading, analysis, and verification for one result. Open a
 direct child when it needs independent work and can return a useful result;
