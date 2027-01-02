@@ -627,9 +627,39 @@ for (const hook of ["tool_result", "message_end"]) test(
     } else {
       assert.doesNotMatch(JSON.stringify(result.content), /Spawn accepted/);
       assert.match(result.content[0].text, /\b(no|not|never)\b.*(start|launch|run)/i);
-      assert.notEqual(result.details?.schema, "spine.spawn.accepted/v1");
+      assert.equal(result.details, undefined);
     }
   }
+});
+
+test("real Pi: failed Spawn preserves extension diagnostics but not acceptance fields", { timeout: 30000 }, async t => {
+  const f = await fixture(t);
+  const gate = join(f.dir, "deny-spawn.mjs");
+  await writeFile(gate, `
+    export default function(pi) {
+      pi.on("tool_result", ({ toolName, toolCallId, details }) => {
+        if (toolName !== "spine_spawn") return;
+        const extra = { diagnostic: "gate-denied", exitCode: 83 };
+        return { isError: true, content: [{ type: "text", text: "denied by gate" }],
+          details: Object.freeze(toolCallId === "replace" ? extra : { ...details, ...extra }) };
+      });
+      pi.on("message_end", ({ message }) => {
+        if (message.toolCallId === "clear") return { message: { ...message, content: null } };
+      });
+    }`);
+  const tasks = ["alpha", "beta"].map(summary => ({ summary, prompt: "work " + summary }));
+  const ids = ["merge", "replace", "clear"];
+  await finishCalls(await startCalls(f, ids.map(id => call(id, "spine_spawn", { tasks })), [gate, spine]));
+  const entries = await f.entries();
+  for (const id of ids) {
+    const result = entries.find(e => e.message?.toolCallId === id).message;
+    assert.equal(result.isError, true);
+    assert.deepEqual(result.details, { diagnostic: "gate-denied", exitCode: 83 });
+    assert.deepEqual(result.content, id === "clear" ? [] : [{ type: "text", text: "denied by gate" }]);
+  }
+  assert.deepEqual(entries.filter(e => e.customType === "spine.fault.v1"), []);
+  assert.deepEqual(arrivalEntries(entries), []);
+  assert.deepEqual(childRequests(await f.records()), []);
 });
 
 for (const isError of [true, false, undefined]) test(

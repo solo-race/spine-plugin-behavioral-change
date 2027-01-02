@@ -443,6 +443,38 @@ test("child prefix: inherited cursor, local work and return survive both native 
   }
 });
 
+const committed = entries => entries.flatMap(e => e.data?.record?.type === "sampling_commit"
+  ? e.data.record.record.executions.map(x => x.origin.execution_ref) : []);
+
+for (const [kind, cleared] of [["null", { content: null }], ["missing", {}], ["empty", { content: [] }]]) {
+  test(`Pi AgentSession: a failed Next with ${kind} content stays empty without faulting`, async t => {
+    const first = await fixture(t, reasoning, {}, undefined, pi => {
+      pi.on("tool_result", e => e.toolCallId === "move" ? { isError: true } : undefined);
+      pi.on("message_end", ({ message }) => {
+        if (message.toolCallId !== "move") return;
+        const { content, ...rest } = message;
+        return { message: { ...rest, ...cleared } };
+      });
+    });
+    const done = fauxAssistantMessage("pause");
+    const live = await first.run([
+      assistant(call("open", "spine_open", { goal: "A" })),
+      assistant(call("move", "spine_next", { goal: "B", memory: "A-result" })), done,
+    ]);
+    const history = first.snapshot();
+    assert.deepEqual(history.filter(e => e.customType === "spine.fault.v1"), []);
+    assert.deepEqual(committed(history), ["open"]);
+    const [continued] = await first.run([done]);
+    const restored = await fixture(t, reasoning, {}, history);
+    const [replayed] = await restored.run([done]);
+    for (const messages of [history.map(e => e.message), live[2].messages, continued.messages, replayed.messages]) {
+      const receipt = messages.find(m => m?.toolCallId === "move");
+      assert.equal(receipt.isError, true);
+      assert.deepEqual(receipt.content, []);
+    }
+  });
+}
+
 for (const model of [flash, reasoning]) {
   for (const [outcome, override] of [
     ["success", undefined],
@@ -458,8 +490,6 @@ for (const model of [flash, reasoning]) {
       assistant(call("open", "spine_open", { goal: "A" })), assistant(probe("evidence")), next("move"), done,
     ]);
     const history = first.snapshot();
-    const committed = entries => entries.flatMap(e => e.data?.record?.type === "sampling_commit"
-      ? e.data.record.record.executions.map(x => x.origin.execution_ref) : []);
     const failed = override !== undefined;
     assert.deepEqual(committed(history), failed ? ["open"] : ["open", "move"]);
     const receipt = history.find(e => e.message?.toolCallId === "move").message;

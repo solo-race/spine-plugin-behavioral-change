@@ -2141,11 +2141,14 @@ function reconcileReceipt(
     ? "Spine Spawn failed. No children were started."
     : `${receipt.toolName} failed. The current node is still ${session.latestContext.projection.cursor.join(".")}.`;
   message.isError = true;
-  message.content = message.content.map(part => part.type === "text" && part.text.includes(receipt.text)
+  // Pi normalizes null or omitted content only after all message_end handlers.
+  message.content = (message.content ?? []).map(part => part.type === "text" && part.text.includes(receipt.text)
     ? { ...part, text: part.text.replaceAll(receipt.text, failure) }
     : part);
   if (spawn && isRecord(message.details) && message.details.schema === "spine.spawn.accepted/v1") {
-    delete message.details;
+    const { schema: _schema, tasks: _tasks, ...diagnostics } = message.details;
+    if (Object.keys(diagnostics).length) message.details = diagnostics;
+    else delete message.details;
   }
 }
 
