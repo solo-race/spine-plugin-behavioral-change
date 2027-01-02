@@ -1,5 +1,5 @@
 import { createAssistantMessageEventStream } from "@earendil-works/pi-ai";
-import { appendFileSync, existsSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync } from "node:fs";
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 export default function(pi) {
   let requests = 0;
@@ -42,7 +42,11 @@ export default function(pi) {
         const task = (id, summary = "alpha") => ({type:"toolCall",id,name:"spine_spawn",arguments:{tasks:[
           {summary,prompt:"return alpha"},{summary:"beta",prompt:"return beta"}]}});
         let content, stopReason;
-        if (!child && (requests === 1 && scenario !== "resume" ||
+        if (!child && scenario === "matrix") {
+          const calls = JSON.parse(readFileSync(process.env.SPINE_REVIEW_GATE, "utf8"))[requests - 1];
+          content = calls ?? [{ type: "text", text: "done" }];
+          stopReason = calls ? "toolUse" : "stop";
+        } else if (!child && (requests === 1 && scenario !== "resume" ||
             requests === 2 && ["duplicate-valid","duplicate-invalid","invalid","cleanup"].includes(scenario))) {
           if (scenario==="invalid" && requests===1) content=[task("invalid"," ")];
           else if (scenario==="duplicate-invalid" && requests===1) content=[task("first"),task("second"," ")];

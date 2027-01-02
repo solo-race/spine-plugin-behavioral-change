@@ -66,7 +66,7 @@ function fixture(t, { inactive = false, fault = false, failStage = false } = {})
   }
   t.after(() => emit("session_shutdown"));
   return {
-    emit, tools, entries, commands,
+    emit, tools, entries, commands, ctx,
     get aborts() { return aborts; }, get runtimeCreations() { return runtimeCreations; },
     faults() { return entries.filter(entry => entry.customType === "spine.fault.v1"); },
     async call(name, input = INPUTS[name], mutate) {
@@ -85,6 +85,7 @@ function fixture(t, { inactive = false, fault = false, failStage = false } = {})
           await emit("tool_result", { toolCallId: toolCall.id, isError });
         },
       });
+      await emit("tool_execution_end", { toolName: name, toolCallId: toolCall.id, result: result.result, isError: result.isError });
       return { ...result, admission, reached };
     },
   };
@@ -240,4 +241,106 @@ test("Pi control admission: real SDK controller runtime errors remain fatal, not
   assert.match(later.admission.reason, /^Spine durability is faulted:/);
   assert.equal(later.result.terminate, undefined);
   assert.equal(f.aborts, 1);
+});
+
+test("Pi control admission: all conflicting Spawns are refused before reservation or staging", async t => {
+  const { PiSpawnBudget } = await import(new URL("spawn-budget.js", dist));
+  const reserve = t.mock.method(PiSpawnBudget.prototype, "reserve");
+  const mixed = ["spine_open", "spine_close", "spine_next"]
+    .flatMap(name => [["spine_spawn", name], [name, "spine_spawn"]]);
+  for (const names of [...mixed, ["spine_spawn", "spine_spawn"], ["spine_spawn"]]) {
+    const f = fixture(t);
+    await f.emit("session_start");
+    await f.emit("context");
+    const input = structuredClone(INPUTS.spine_spawn);
+    if (names.length === 1) input.tasks[1].summary = " child a ";
+    const content = names.map((name, i) => ({
+      id: "call-" + (i + 1), type: "toolCall", name, arguments: name === "spine_spawn" ? input : INPUTS[name],
+    }));
+    await f.emit("message_end", {message: {role: "assistant", content, stopReason: "toolUse", timestamp: 1}});
+    for (const {id, name} of content) {
+      if (name !== "spine_spawn") continue;
+      const refused = await f.emit("tool_call", {toolName: name, toolCallId: id, input});
+      assert.equal(refused?.block, true, names.join(","));
+      assert.match(refused.reason, /separately|one spine_spawn|unique/i);
+    }
+    assert.equal(reserve.mock.callCount(), 0);
+    assert.equal(f.commands.some(command => ["register_execution", "stage_execution"].includes(command.type)), false);
+    assert.equal(f.aborts, 0);
+  }
+});
+
+test("Pi control admission: a later veto returns the whole batch reservation before the next sampling", async t => {
+  const { PiSpawnBudget } = await import(new URL("spawn-budget.js", dist));
+  const reserve = t.mock.method(PiSpawnBudget.prototype, "reserve");
+  const release = t.mock.method(PiSpawnBudget.prototype, "release");
+  const f = fixture(t);
+  await f.emit("session_start");
+  for (let i = 0; i < 2; i++) {
+    await f.emit("context");
+    const name = "spine_spawn", id = "same", input = INPUTS[name];
+    const message = {role: "assistant", timestamp: 1, stopReason: "toolUse",
+      content: [{type: "toolCall", id, name, arguments: input}]};
+    await f.emit("message_end", {message});
+    assert.equal(await f.emit("tool_call", {toolName: name, toolCallId: id, input}), undefined);
+    await f.emit("tool_execution_end", {toolName: name, toolCallId: id, isError: true});
+    await f.emit("message_end", {message: {role: "toolResult", toolCallId: id, toolName: name,
+      isError: true, content: [{type: "text", text: "blocked"}], timestamp: 2}});
+    await f.emit("turn_end", {message});
+    assert.equal(reserve.mock.callCount(), i + 1);
+    assert.equal(release.mock.callCount(), i + 1);
+    assert.deepEqual(release.mock.calls[i].arguments[0], reserve.mock.calls[i].result);
+    assert.equal(f.aborts, 0);
+  }
+});
+
+for (const name of ["spine_open", "spine_spawn"]) {
+  test(`Pi control admission: abort after ${name} returns cancels the sampling but only rolls back Spawn`, async t => {
+    const { PiSpawnBudget } = await import(new URL("spawn-budget.js", dist));
+    const release = t.mock.method(PiSpawnBudget.prototype, "release");
+    const f = fixture(t);
+    await f.emit("session_start");
+    await f.emit("context");
+    const input = INPUTS[name], id = "move";
+    const message = {role: "assistant", timestamp: 1, stopReason: "toolUse",
+      content: [{type: "toolCall", id, name, arguments: input}]};
+    await f.emit("message_end", {message});
+    const call = { toolName: name, toolCallId: id, input };
+    assert.equal(await f.emit("tool_call", call), undefined);
+    const result = await f.tools.get(name).execute(id, input);
+    f.ctx.signal = AbortSignal.abort();
+    await f.emit("tool_execution_end", { ...call, result, isError: false });
+    assert.deepEqual(f.commands.filter(c => c.type === "finish_execution"),
+      [{ type: "finish_execution", key: id, succeeded: name === "spine_open" }]);
+    assert.equal(release.mock.callCount(), name === "spine_spawn" ? 1 : 0);
+    await f.emit("message_end", {message: {role: "toolResult", toolCallId: id, toolName: name,
+      ...result, isError: false, timestamp: 2}});
+    assert.deepEqual(await f.emit("tool_call", { ...call, toolCallId: "late" }),
+      { block: true, reason: "Spine sampling cancelled." });
+    await f.emit("turn_end", {message});
+    assert.equal(f.commands.find(c => c.type === "prepare_finish").terminal, "cancelled");
+    assert.equal(f.aborts, 0);
+  });
+}
+
+test("Pi control admission: the complete assignment fits argv, but embedded NUL cannot travel", async t => {
+  const { PiSpawnBudget } = await import(new URL("spawn-budget.js", dist));
+  const { decodeSpineSpawnTasks, spineChildAssignmentText } = await import("@spinejit/spine-sdk/host");
+  const { execFileSync } = await import("node:child_process");
+  const tasks = decodeSpineSpawnTasks({tasks: ["a","b","c"].map(c => ({summary: c.repeat(4096), prompt: c.repeat(7168)}))});
+  const assignment = spineChildAssignmentText(tasks[0], tasks);
+  assert.equal(execFileSync(process.execPath, ["-e", "process.stdout.write(process.argv[1])", assignment], {encoding: "utf8"}), assignment);
+  const reserve = t.mock.method(PiSpawnBudget.prototype, "reserve");
+  const f = fixture(t);
+  await f.emit("session_start");
+  await f.emit("context");
+  for (const key of ["summary", "prompt"]) {
+    const input = structuredClone(INPUTS.spine_spawn);
+    input.tasks[1][key] += "\0";
+    const result = await f.call("spine_spawn", input);
+    assert.equal(result.isError, true);
+    assert.match(result.admission.reason, /NUL/);
+  }
+  assert.equal(reserve.mock.callCount(), 0);
+  assert.equal(f.aborts, 0);
 });

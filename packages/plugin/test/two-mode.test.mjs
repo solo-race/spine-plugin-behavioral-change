@@ -18,7 +18,7 @@ function fixture() {
     registerTool(tool) {
       tools.set(tool.name, tool);
       active = active.filter(name => name !== tool.name);
-      if ((tool.exposure ?? "direct") === "direct") active.push(tool.name);
+      if (["direct", "model-only"].includes(tool.exposure ?? "direct")) active.push(tool.name);
     },
     getActiveTools() { return active; }, setActiveTools(names) { active = names; },
     appendEntry(type, data) { entries.push({type, data}); },
@@ -57,7 +57,7 @@ for (const order of ["l1-first", "sdk-first"]) {
     assert.deepEqual(await f.emit("context", {messages}), {});
     assert.equal(await f.emit("context_with_system", {messages}), undefined);
     assert.equal(await f.emit("session_before_compact"), undefined);
-    for (const name of ["session_tree", "message_end", "before_provider_request", "tool_call", "tool_result", "turn_end", "session_compact"]) await f.emit(name);
+    for (const name of ["session_tree", "message_end", "before_provider_request", "tool_call", "tool_result", "tool_execution_end", "turn_end", "session_compact"]) await f.emit(name);
     await f.emit("before_agent_start", {systemPromptOptions: options});
     assert.equal(options.appendSystemPrompt, "unchanged");
     let offers = 0;
@@ -86,6 +86,7 @@ for (const l1 of [false, true]) {
     createPiExtension({ onSessionReady() { ready++; } })(f.pi);
     await f.emit("session_start");
     assert.equal(ready, 1);
+    for (const tool of f.tools.values()) assert.equal(tool.exposure, "model-only");
     assert.deepEqual(f.pi.getActiveTools().sort(), ["spine_close", "spine_next", "spine_open", "spine_spawn"]);
     const event = { systemPromptOptions: { appendSystemPrompt: "original" } };
     await f.emit("before_agent_start", event);

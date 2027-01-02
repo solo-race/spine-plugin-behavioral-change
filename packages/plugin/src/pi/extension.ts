@@ -41,6 +41,7 @@ import {
 } from "@spinejit/spine-sdk/host";
 import { Type } from "typebox";
 
+import { projectScope, scopeAnchor, type ScopeAnchor } from "./scope.js";
 import { PI_SPINE_CONFIG } from "./config.js";
 import { BUDGET_FLAG, PiSpawnBudget, PI_SPAWN_MIN_TASKS, PI_SPAWN_MAX_TASKS, type PiSpawnLimits } from "./spawn-budget.js";
 import { watchParent } from "./parent-watch.js";
@@ -256,6 +257,11 @@ interface ActivePiSession {
   arrivalOrder: string[];
   startedBirths: Set<string>;
   latestContext: PublishedContext;
+  // Pi executes controls sequentially. Keep the exact text we emitted until
+  // the corresponding message_end, independent of subsequent result hooks.
+  pendingReceipt?: { toolCallId: string; toolName: SpineToolName; text: string; failed: boolean };
+  scopeAnchor?: ScopeAnchor | undefined;
+  promptOptions?: { forceSystemPrompt?: string | undefined };
   branch: LivePiBranch;
   bindings: PiSourceBindings;
 }
@@ -322,7 +328,7 @@ function activatePiExtension(
     create: (thread: string) => createNodeSpineRuntime({
       thread,
       features: ["jit", "spawn"],
-      configToml,
+      configToml: slot.budget?.depthExhausted ? withoutSpawnGuidance(configToml) : configToml,
     }),
   };
 
@@ -384,7 +390,9 @@ function activatePiExtension(
           throw new Error(`Pi compaction plugin conflict: @spinejit/pi-spinejit cannot load with ${claim.owner}. Enable only one compaction plugin.`);
         }
       }
-      if (previousMode === "st") registerSpineTools(pi, slot, configToml);
+      // Only inherited depth is permanent. A busy ledger is never a reason
+      // to hide tools from a later request.
+      if (previousMode === "st" || slot.budget.depthExhausted) registerSpineTools(pi, slot, configToml);
     }
     slot.mode = mode;
   });
@@ -421,11 +429,13 @@ function registerSpineTools(
   pi: ExtensionAPI,
   slot: MutableSessionSlot,
   configToml: string,
-  exposure: "direct" | "hidden" = "direct",
+  exposure: "model-only" | "hidden" = "model-only",
 ): void {
   for (const tool of loadCanonicalSpineTools(configToml)) {
     const name = tool.name;
     if (!isSpineToolName(name)) throw new Error(`unknown Spine tool ${name}`);
+    const execute = async (toolCallId: string, params: unknown) =>
+      admittedToolResult(slot, toolCallId, name, params as Record<string, unknown>);
     if (name === "spine_spawn") {
       if (!slot.spawnEnabled) continue;
       const schema = tool.parameters as unknown as { properties: Record<string, Record<string, unknown>> };
@@ -433,19 +443,12 @@ function registerSpineTools(
       // children start after this turn commits their births (turn_end).
       pi.registerTool({
         name: tool.name,
-        exposure,
+        exposure: slot.budget?.depthExhausted ? "hidden" : exposure,
         label: tool.label,
         description: tool.description,
         parameters: Type.Unsafe({ ...tool.parameters, properties: { ...schema.properties, tasks: { ...schema.properties.tasks, minItems: PI_SPAWN_MIN_TASKS, maxItems: PI_SPAWN_MAX_TASKS } } }),
         executionMode: "sequential",
-        async execute(_toolCallId, params) {
-          const input = params as unknown as Record<string, unknown>;
-          const tasks = decodeSpawnTasks(input);
-          return {
-            content: [{ type: "text", text: `Spine Spawn accepted ${tasks.length} tasks. This continuation waits for all results before resuming.` }],
-            details: spawnAcceptedDetails(tasks),
-          };
-        },
+        execute,
         renderCall(args, theme) {
           const record = isRecord(args) ? args : {};
           const tasks = Array.isArray(record.tasks) ? record.tasks : [];
@@ -463,10 +466,11 @@ function registerSpineTools(
       label: tool.label,
       description: tool.description,
       parameters: tool.parameters,
+      // Pi 1.1 otherwise prepares the whole batch before executing any
+      // candidate, so a later call cannot know whether the first failed.
+      executionMode: "sequential",
       renderShell: "self",
-      async execute(_toolCallId, params) {
-        return toolResult(admittedToolResult(slot, name, params as unknown as Record<string, unknown>));
-      },
+      execute,
       renderCall() {
         return linesComponent([]);
       },
@@ -655,6 +659,7 @@ function registerLifecycleHandlers(
       if (event.message.role === "user" || event.message.role === "custom") {
         await observePersistedPiSources(session);
       }
+      if (message.role === "toolResult") reconcileReceipt(session, message);
       await session.lifecycle.observeMessage(message as PiAgentMessage);
     });
     if (message !== event.message) return { message };
@@ -668,7 +673,8 @@ function registerLifecycleHandlers(
       assertCurrentSession(slot, session);
       const branch = session.branch.read();
       const leaf = branch.entries.at(-1)?.id ?? null;
-      const { messages, unfolded } = materializeFromBranch(session.latestContext, session.bindings, branch, event);
+      const { messages, unfolded, anchor } = materializeFromBranch(session.latestContext, session.bindings, branch, event);
+      session.scopeAnchor = anchor;
       if (unfolded && !slot.unfolded) {
         const notice = `Spine sent a request without folding it: ${unfolded} Load Spine before the extension that did this.`;
         pi.appendEntry("spine.fold_degraded.v1", {
@@ -695,6 +701,25 @@ function registerLifecycleHandlers(
       return { messages: [] };
     }
   });
+  pi.on("context_with_system", async ({ messages }, ctx) => {
+    if (slot.mode !== "sdk" || slot.fault !== null) return;
+    try {
+      const session = await requireSession(slot);
+      assertCurrentSession(slot, session);
+      const birth = (ctx.sessionManager.getHeader?.() as { birth?: number[] } | null)?.birth;
+      return { messages: projectScope(messages, session.latestContext.projection, session.scopeAnchor,
+        birth, () => session.runtime.nodePrompt(), session.promptOptions?.forceSystemPrompt !== undefined) };
+    } catch (cause) {
+      // Pi reports a thrown hook error but proceeds with the old transcript.
+      if (slot.current === null && isAbortError(slot.fault)) return;
+      faultAndAbort(pi, slot, ctx, { hook: "context_with_system", stage: "project_scope" }, cause);
+    }
+  });
+  // Pi may cache the aborted stream's context and replay it with a fresh
+  // signal. Never warm an incomplete request after a lifecycle fault.
+  pi.on("cache_warming_decision", () => {
+    if (slot.mode === "sdk" && slot.fault !== null) return { action: "stop" };
+  });
   pi.on("agent_settled", async (event, ctx) => {
     if (slot.mode !== "sdk" || slot.current === null || slot.fault !== null) return;
     const { children, latestContext } = slot.current;
@@ -717,6 +742,8 @@ function registerLifecycleHandlers(
     await observePersistedPiSources(session);
     const options = event.systemPromptOptions;
     if (options === undefined) return;
+    // Later handlers can also set forceSystemPrompt on these same options.
+    session.promptOptions = options;
     // An earlier handler that returned { systemPrompt } makes Pi send that text
     // as the whole prompt and ignore appendSystemPrompt, so extend it instead.
     if (options.forceSystemPrompt !== undefined) {
@@ -727,16 +754,28 @@ function registerLifecycleHandlers(
   });
   pi.on("tool_call", async (event, ctx) => {
     if (slot.mode !== "sdk") return;
+    if (!isSpineToolName(event.toolName)) return;
+    if (ctx.signal?.aborted) return { block: true, reason: "Spine sampling cancelled." };
     if (event.toolName === "spine_spawn" && slot.reserved !== undefined) {
       return { block: true, reason: "Only one Spine Spawn batch per response." };
     }
     let ownedReservation: string[] | undefined;
     try {
-      const admission = controlToolAdmission(slot, ctx, event.toolName, event.input);
+      const admission = controlToolAdmission(slot, ctx, event.toolCallId, event.toolName, event.input);
       if (admission !== undefined) return admission;
       if (event.toolName === "spine_spawn") {
         try {
-          ownedReservation = slot.budget!.reserve(decodeSpawnTasks(event.input).length);
+          const tasks = decodeSpawnTasks(event.input);
+          if (new Set(tasks.map(task => task.summary.trim())).size !== tasks.length) {
+            return { block: true, reason: "Give each spine_spawn task a unique summary." };
+          }
+          // Pi sends one complete assignment as a single argv string.
+          // The SDK already bounds the prompt, identity and all peer names,
+          // but Node cannot transport a NUL anywhere in that argument.
+          if (tasks.some(task => task.summary.includes("\0") || task.prompt.includes("\0"))) {
+            return { block: true, reason: "Remove NUL characters from spine_spawn summaries and prompts." };
+          }
+          ownedReservation = slot.budget!.reserve(tasks.length);
           slot.reserved = ownedReservation;
         } catch (cause) {
           return { block: true, reason: (cause instanceof Error ? cause.message : String(cause)) + " Use sequential Spine branches." };
@@ -749,7 +788,13 @@ function registerLifecycleHandlers(
       );
       return undefined;
     } catch (cause) {
-      if (ownedReservation !== undefined && slot.reserved === ownedReservation) await releaseReservation(slot);
+      if (ownedReservation !== undefined && slot.reserved === ownedReservation) {
+        try { await releaseReservation(slot); }
+        catch (error) {
+          faultAndAbort(pi, slot, ctx, { hook: "tool_call", stage: "release_reservation" }, error);
+          return { block: true, reason: "Spine Spawn reservation cleanup failed", terminate: true };
+        }
+      }
       if (cause instanceof PiSpineToolLimitError) {
         return { block: true, reason: cause.message };
       }
@@ -757,16 +802,24 @@ function registerLifecycleHandlers(
         return { block: true, reason: cause.cause.message };
       }
       faultAndAbort(pi, slot, ctx, { hook: "tool_call", stage: "register_tool_call" }, cause);
-      if ((PI_SPINE_TOOL_NAMES as readonly string[]).includes(event.toolName)) {
-        return { block: true, reason: "Spine lifecycle fault", terminate: true };
-      }
-      return undefined;
+      return { block: true, reason: "Spine lifecycle fault", terminate: true };
     }
   });
-  pi.on("tool_result", async (event, ctx) => {
-    if (slot.mode !== "sdk") return;
-    await guardHook(pi, slot, ctx, { hook: "tool_result", stage: "finish_tool_call" }, async () => {
-      await (await requireSession(slot)).lifecycle.finishToolCall(event.toolCallId, !event.isError);
+  // Pi emits the finalized execution outcome even for vetoes (no tool_result),
+  // before any message_end handler can replace the transcript's result.
+  pi.on("tool_execution_end", async ({ toolName, toolCallId, isError, parentToolCallId }, ctx) => {
+    if (slot.mode !== "sdk" || slot.fault !== null || parentToolCallId !== undefined || !isSpineToolName(toolName)) return;
+    await guardHook(pi, slot, ctx, { hook: "tool_execution_end", stage: "finish_tool_call" }, async () => {
+      const session = await requireSession(slot);
+      // Cancellation ends the sampling, not a confirmed Open/Next/Close.
+      // Spawn only reserved slots; its children have not started yet.
+      const succeeded = isError === false && (toolName !== "spine_spawn" || !ctx.signal?.aborted);
+      const finished = await session.lifecycle.finishToolCall(toolCallId, succeeded, toolName);
+      if (finished && !succeeded) {
+        const receipt = session.pendingReceipt;
+        if (receipt?.toolCallId === toolCallId && receipt.toolName === toolName) receipt.failed = true;
+        if (toolName === "spine_spawn") await releaseReservation(slot);
+      }
     });
   });
   pi.on("turn_end", async (event, ctx) => {
@@ -776,6 +829,7 @@ function registerLifecycleHandlers(
     await guardHook(pi, slot, ctx, boundary, async () => {
       const session = await requireSession(slot);
       if (session !== slot.current) return;
+      delete session.pendingReceipt;
       const commit = await session.lifecycle.finishTurn({
         message: event.message as PiAgentMessage,
         aborted: ctx.signal?.aborted === true,
@@ -1293,12 +1347,24 @@ function matchMessages(known: readonly PiAgentMessage[], incoming: readonly PiAg
   indexCallers(incoming).forEach((caller, at) => {
     if (caller >= 0 && places[caller]! < 0) places[at] = -1;
   });
-  return { places, calls };
+  // Folding can use weaker evidence (including a call id alone). Placement
+  // of an instruction requires the unique saved message id or an unchanged,
+  // unambiguous assistant message from an older session.
+  function canAnchor(place: number): boolean {
+    if (place < 0) return false;
+    const at = places.indexOf(place);
+    if (at < 0) return false;
+    const unique = (key: string) => byKey.get(key) === place && again.get(key) === at;
+    if (keys[at]![0]!.some(unique)) return true;
+    return keys[at]![2]!.some(unique) && matchesPiCopy(known[place], incoming[at]);
+  }
+  return { places, calls, canAnchor };
 }
 
 /** What a request sends, and why Spine could not fold it, if it could not. */
 interface MaterializedRequest {
   messages: PiAgentMessage[];
+  anchor?: ScopeAnchor | undefined;
   unfolded: string | null;
 }
 
@@ -1313,7 +1379,7 @@ function foldEditedRequest(
   const projected = branchMessages(entries);
   const known = entries.flatMap(({ sourceEntry: { id } }, pos) =>
     projected.get(id)!.map((message, slot) => ({ id, pos, slot, message })));
-  const { places, calls } = matchMessages(known.map(item => item.message), incoming);
+  const { places, calls, canAnchor } = matchMessages(known.map(item => item.message), incoming);
   // A call that changed the tree and is gone while an unknown one is there can be the same call, rewritten or moved.
   // Then nothing may repeat what it said, so this request opens no new fold.
   const committed = committedCalls(entries);
@@ -1346,7 +1412,8 @@ function foldEditedRequest(
   withoutAnyReasoning(own.map(item => item.message)).forEach((message, i) => { own[i]!.message = message; });
   own.sort((a, b) => a.after - b.after);
 
-  const cells = materializeWithEdits(publication, bindings, entries, sources, projectedMessages, new Map([...committed, ...now]))
+  const currentCalls = new Map([...committed, ...now]);
+  const cells = materializeWithEdits(publication, bindings, entries, sources, projectedMessages, currentCalls)
     .filter(({ writtenBy }) => !rewritten.has(writtenBy?.entryId ?? ""));
   // Without its entry, a source renders from Spine's own copy, which lacks the edit.
   if (cells.some(({ origin }) => origin.type === "unlinked" || (origin.type === "entry" && !projected.has(origin.entryId))) &&
@@ -1366,7 +1433,10 @@ function foldEditedRequest(
     messages.push(cell.message);
   }
   while (next < own.length) messages.push(own[next++]!.message);
-  return rewritten.size === 0 ? { messages, unfolded: null } : {
+  return rewritten.size === 0 ? {
+    messages, unfolded: null,
+    anchor: scopeAnchor(published.projection, sources, cells, currentCalls, id => canAnchor(known.findIndex(item => item.id === id))),
+  } : {
     messages: withoutAnyReasoning(messages),
     unfolded: "an extension rewrote a Spine call, and Spine cannot tell which one it was.",
   };
@@ -1418,8 +1488,13 @@ function materializeFromBranch(
       return foldEditedRequest(published, bindings, projection.entries, sources ?? [], incoming as PiAgentMessage[]);
     }
   }
-  const cells = materializeWithEdits(published, bindings, projection.entries, sources ?? [], branchMessages(projection.entries));
-  return { messages: cells.map(cell => cell.message), unfolded: null };
+  const calls = committedCalls(projection.entries);
+  const cells = materializeWithEdits(published, bindings, projection.entries, sources ?? [], branchMessages(projection.entries), calls);
+  return {
+    messages: cells.map(cell => cell.message),
+    unfolded: null,
+    anchor: request && sources ? scopeAnchor(published.projection, sources, cells, calls) : undefined,
+  };
 }
 
 async function initializeSession(
@@ -1526,6 +1601,15 @@ function childRuntimeFlags(ctx: ExtensionContext): string[] {
   return flags;
 }
 
+/** Suppress the optional SDK Spawn advice, never the same words inside a task or peer name. */
+function childAssignment(task: SpawnTask, peers: readonly SpawnTask[], canSpawn: boolean): string {
+  const assignment = spineChildAssignmentText(task, peers);
+  if (canSpawn) return assignment;
+  const advice = " Use spine_spawn only when this assignment itself has two or more independent parallel sub-assignments.";
+  const index = assignment.lastIndexOf(advice, assignment.length - task.prompt.length - advice.length);
+  return index < 0 ? assignment : assignment.slice(0, index) + assignment.slice(index + advice.length);
+}
+
 /** One attempt of one child: a fresh session from the birth prefix, or the same session continued. */
 async function executePiChild(
   pi: ExtensionAPI,
@@ -1538,14 +1622,15 @@ async function executePiChild(
   child: SpawnChildContext,
   sessionIds: Map<number, string>,
   compactionMode: PiCompactionOwnership,
+  budgetFlag: string,
+  canSpawn: boolean,
   childInvocation?: PiChildInvocationFactory,
-  budgetFlag?: string,
 ): Promise<SpawnChildTerminal> {
   const producer = child.producer.join(".");
   const destPath = childSessionPath(scope, birth, child.attempt);
   let sessionId: string;
   let prompt: string;
-  const assignment = spineChildAssignmentText(task, peers);
+  const assignment = childAssignment(task, peers, canSpawn);
   if (child.mode === "initial" || child.mode === "retry") {
     if (prefix === null) throw new Error(`Pi Spawn child ${producer} has no birth context to start from`);
     sessionId = await writeChildPrefixSession({
@@ -1610,7 +1695,7 @@ async function executePiChild(
   const childCompactionArgs = compactionMode === "host" && usesCanonicalModule
     ? [`--${CHILD_COMPACTION_FLAG}=host`]
     : [];
-  const tools = pi.getActiveTools();
+  const tools = pi.getActiveTools().filter(name => canSpawn || name !== "spine_spawn");
   if (child.signal.aborted) return { outcome: "aborted", diagnostic: "child cancelled before invocation" };
   const result = await pi.exec(
     invocation.command,
@@ -1624,9 +1709,9 @@ async function executePiChild(
       ...extraExtensionPaths.flatMap((path) => ["--extension", path]),
       `--${CHILD_FLAG}=true`,
       `--${PARENT_PID_FLAG}=${process.pid}`,
-      ...(budgetFlag === undefined ? [] : [budgetFlag]),
+      budgetFlag,
       ...childCompactionArgs,
-      // The child runs with exactly the parent's active tools.
+      // Never add tools to the parent's active set.
       ...(tools.length === 0 ? ["--no-tools"] : ["--tools", tools.join(",")]),
       ...childRuntimeFlags(ctx),
       prompt,
@@ -1656,24 +1741,25 @@ const CONTROL_TOOLS = ["spine_open", "spine_close", "spine_next", "spine_spawn"]
 function controlToolAdmission(
   slot: MutableSessionSlot,
   ctx: ExtensionContext,
-  toolName: string,
+  toolCallId: string,
+  toolName: SpineToolName,
   input: Record<string, unknown>,
 ): { block: true; reason: string } | undefined {
-  if (!CONTROL_TOOLS.includes(toolName as (typeof CONTROL_TOOLS)[number])) return undefined;
   if (toolName === "spine_spawn" && !slot.spawnEnabled) {
     return { block: true, reason: "spine_spawn is disabled (enableSpawn: false)" };
   }
-  operationFromPiToolCall(toolName as (typeof CONTROL_TOOLS)[number], input);
+  operationFromPiToolCall(toolName, input);
   const fault = slot.fault ?? slot.current?.lifecycle.fault ?? null;
   if (fault !== null) {
     const detail = fault instanceof Error ? fault.message : String(fault);
     return { block: true, reason: `Spine durability is faulted: ${detail}` };
   }
   if (slot.current === null) return undefined;
-  const reason = spineToolRefusal(
+  const { sources } = slot.current.branch.read();
+  const reason = slot.current.lifecycle.responseRefusal(toolCallId, toolName, sources) ?? spineToolRefusal(
     slot.current.latestContext.projection,
-    toolName as (typeof CONTROL_TOOLS)[number],
-    enteredArrivals(slot.current.branch.read().sources),
+    toolName,
+    enteredArrivals(sources),
     (ctx.sessionManager.getHeader() as { birth?: number[] } | null)?.birth ?? null,
     slot.current.lifecycle.responseCalls,
   );
@@ -1796,7 +1882,8 @@ function launchChildren(
             if (child.signal.aborted) return { outcome: "aborted", diagnostic: "child cancelled before invocation" };
             prefix ??= leaf === null ? [] : ctx.sessionManager.getBranch(leaf);
             if (leaf !== null && prefix.at(-1)?.id !== leaf) throw new Error("Pi Spawn birth context is unavailable");
-            return executePiChild(pi, ctx, scope, ref, prefix, peers, task, child, sessionIds, compactionMode, childInvocation, budget.childFlag(reservation));
+            return executePiChild(pi, ctx, scope, ref, prefix, peers, task, child, sessionIds, compactionMode,
+              budget.childFlag(reservation), budget.depth + 1 < budget.limits.maxDepth, childInvocation);
           },
         },
       }).catch(cause => toArrival(birth.producer, {
@@ -2023,14 +2110,52 @@ function disposeCurrent(slot: MutableSessionSlot): void {
   slot.current = null;
 }
 
-/** The tree the model saw when it made the call being admitted. */
-function admittedToolResult(slot: MutableSessionSlot, name: SpineToolName, input: Record<string, unknown>): string {
-  if (slot.current === null) throw new Error("a Spine tool ran before its session published a context");
-  return spineToolResult(slot.current.latestContext.projection, name, input, slot.current.runtime.nodePrompt());
+function admittedToolResult(
+  slot: MutableSessionSlot, toolCallId: string, toolName: SpineToolName, input: Record<string, unknown>,
+) {
+  const session = slot.current;
+  if (!session) throw new Error("a Spine tool ran before its session published a context");
+  const tasks = toolName === "spine_spawn" ? decodeSpawnTasks(input) : undefined;
+  // AgentSession replaces ALL system messages after context_with_system
+  // when an extension forces a prompt. If the mode changes later, projectScope
+  // adjusts only the request copy, never the stored receipt.
+  const text = tasks
+    ? `Spine Spawn accepted ${tasks.length} tasks. This continuation waits for all results before resuming.`
+    : spineToolResult(session.latestContext.projection, toolName, input,
+        session.promptOptions?.forceSystemPrompt === undefined ? "" : session.runtime.nodePrompt());
+  session.pendingReceipt = { toolCallId, toolName, text, failed: false };
+  return { content: [{ type: "text" as const, text }], details: tasks ? spawnAcceptedDetails(tasks) : { staged: true } };
 }
 
-function toolResult(text: string) {
-  return { content: [{ type: "text" as const, text }], details: { staged: true } };
+/** Native providers may only send the text, not Pi's isError flag. Replace
+ * our own success text on rollback, leaving extension diagnostics intact. */
+function reconcileReceipt(
+  session: ActivePiSession, message: Extract<ContextEvent["messages"][number], { role: "toolResult" }>,
+): void {
+  const receipt = session.pendingReceipt;
+  if (!receipt || receipt.toolCallId !== message.toolCallId || receipt.toolName !== message.toolName) return;
+  delete session.pendingReceipt;
+  if (!receipt.failed) return;
+  const spawn = receipt.toolName === "spine_spawn";
+  const failure = spawn
+    ? "Spine Spawn failed. No children were started."
+    : `${receipt.toolName} failed. The current node is still ${session.latestContext.projection.cursor.join(".")}.`;
+  message.isError = true;
+  // Pi normalizes null or omitted content only after all message_end handlers.
+  const content = message.content ?? [];
+  // Native serializers join text blocks with newlines. Only collapse an exact receipt.
+  const splitReceipt = content.length > 1 && content.every(part => part.type === "text") &&
+    content.map(part => part.text).join("\n") === receipt.text;
+  message.content = splitReceipt
+    ? [{ type: "text", text: failure }]
+    : content.map(part => part.type === "text" && part.text.includes(receipt.text)
+      ? { ...part, text: part.text.replaceAll(receipt.text, failure) }
+      : part);
+  if (spawn && isRecord(message.details) && message.details.schema === "spine.spawn.accepted/v1") {
+    const { schema: _schema, tasks: _tasks, ...diagnostics } = message.details;
+    if (Object.keys(diagnostics).length) message.details = diagnostics;
+    else delete message.details;
+  }
 }
 
 function resolveActiveExtensionPath(pi: ExtensionAPI): string | undefined {
