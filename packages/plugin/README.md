@@ -228,7 +228,9 @@ inherited cursor gets assignment rules, not the assignment text.
 Pi 1.1 discards system sections when an extension forces the entire system
 prompt. On those requests Spine puts the rules in the current task's Open/Next
 receipt instead. If the prompt mode changes, Spine adjusts only the request
-copy of the matching receipt, without restoring a removed or edited goal.
+copy of the matching receipt. It updates a single intact node descriptor,
+preserves surrounding notes, and skips missing or ambiguous descriptors
+without restoring a removed or edited goal.
 
 A just-closed task immediately loses its current-scope role. Its conversation
 still shows as it was until a model response after it completes; the

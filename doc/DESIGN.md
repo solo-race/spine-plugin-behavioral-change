@@ -160,7 +160,16 @@ but Pi still emits `tool_execution_end`. Spine matches this event by call ID
 and tool name, after result hooks and before `message_end` can rewrite the
 transcript. Only confirmed failure frees the position for another candidate.
 Cancellation ends the sampling without undoing a successful Open, Next or
-Close. Unfinished calls fail and a cancelled Spawn releases its reservation.
+Close. Unfinished calls fail. Cancellation before Spawn settles releases its
+reservation; after it settles, the batch stands and each child returns an
+arrival, even if aborted.
+
+Some providers send only the tool text, not Pi's `isError` flag. If an
+execution fails, Spine replaces its own success text in the matching
+`message_end` result before observation and persistence. It preserves
+extension diagnostics and removes a rolled-back Spawn's acceptance details.
+The result message never decides whether the operation succeeded.
+
 Pi exposes no trusted Plan state here. Task boundaries remain a model
 decision, not a tool-count rule.
 

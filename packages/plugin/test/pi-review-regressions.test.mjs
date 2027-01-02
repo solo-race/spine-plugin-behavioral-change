@@ -537,23 +537,34 @@ function memories(messages) {
     .filter(s => s?.startsWith("<spine_memory "));
 }
 
-for (const [operation, target, from, to] of [
-  ["Next", "move", "1.1", "1.2"],
-  ["Close", "close2", "1.2", "1"],
-]) test(`RPC abort after ${operation} must not leave a false success across restart`, { timeout: 40000 }, async t => {
-  const f = await fixture(t);
+async function abortCalls(f, calls, extension, hook = "tool_result") {
   const wait = join(f.dir, "wait-for-abort.mjs");
-  // Block after execute returned, without changing the eventual tool result.
+  // Hold the last result on either side of tool_execution_end. For message_end,
+  // stop before Spine sees the message, but after it has settled the execution.
   await writeFile(wait, `
     import { writeFile } from "node:fs/promises";
     export default function(pi) {
-      pi.on("tool_result", async ({toolCallId}, ctx) => {
-        if (toolCallId !== "${target}") return;
+      pi.on("${hook}", async (event, ctx) => {
+        if ((event.message ?? event).toolCallId !== "${calls.at(-1).id}") return;
         await writeFile(process.env.SPINE_REVIEW_OBSERVER, "ready");
         if (!ctx.signal.aborted) await new Promise(resolve =>
           ctx.signal.addEventListener("abort", resolve, {once:true}));
       });
     }`);
+  const run = await startCalls(f, calls, hook === "message_end" ? [wait, extension] : [extension, wait]);
+  await run.until(async () => {
+    try { await access(f.blocked); return true; }
+    catch (e) { if (e.code === "ENOENT") return false; throw e; }
+  });
+  run.send({ id: "stop", type: "abort" });
+  await finishCalls(run);
+}
+
+for (const [operation, target, from, to] of [
+  ["Next", "move", "1.1", "1.2"],
+  ["Close", "close2", "1.2", "1"],
+]) test(`RPC abort after ${operation} must not leave a false success across restart`, { timeout: 40000 }, async t => {
+  const f = await fixture(t);
   const calls = [
     call("a", "spine_open", { goal: "P1" }),
     call("p1mark", "ping"),
@@ -563,13 +574,7 @@ for (const [operation, target, from, to] of [
     call("root", "ping"), // Force one more sampling so Close has actually folded.
   ];
   const split = calls.findIndex(c => c.id === target) + 1;
-  const first = await startCalls(f, calls.slice(0, split), [admission, wait]);
-  await first.until(async () => {
-    try { await access(f.blocked); return true; }
-    catch (e) { if (e.code === "ENOENT") return false; throw e; }
-  });
-  first.send({ id: "stop", type: "abort" });
-  await finishCalls(first);
+  await abortCalls(f, calls.slice(0, split), admission);
   const entries = await f.entries();
   const receipt = entries.find(e => e.message?.toolCallId === target)?.message;
   const cursor = entries.findLast(e => e.customType === "admission.trace" && e.data.step === "commit")?.data.id;
@@ -588,6 +593,43 @@ for (const [operation, target, from, to] of [
     text: ['<spine_memory node_id="1.1">\nP1-unique-result\n</spine_memory>',
            '<spine_memory node_id="1.2">\nP2-unique-result\n</spine_memory>'],
   });
+});
+
+for (const hook of ["tool_result", "message_end"]) test(
+  `RPC abort during Spawn ${hook} replays the settled outcome`, { timeout: 40000 }, async t => {
+  const f = await fixture(t);
+  const tasks = ["alpha", "beta"].map(summary => ({ summary, prompt: "work " + summary }));
+  const batch = id => call(id, "spine_spawn", { tasks });
+  await abortCalls(f, [batch("send")], spine, hook);
+  const settled = hook === "message_end";
+  const entries = await f.entries();
+  const executions = entries.flatMap(e => e.data?.record?.type === "sampling_commit"
+    ? e.data.record.record.executions.map(x => x.origin.execution_ref) : []);
+  assert.deepEqual(executions, settled ? ["send"] : []);
+  assert.deepEqual(arrivalEntries(entries).map(e => e.details.arrival.outcome), settled ? ["aborted", "aborted"] : []);
+  assert.equal(childRequests(await f.records()).length, 0);
+
+  const resumed = await startCalls(f, settled ? [] : [batch("retry")], [spine]);
+  await finishCalls(resumed);
+  const rows = await f.records();
+  assert.deepEqual(childRequests(rows).map(r => r.id).sort(), settled ? [] : ["alpha", "beta"]);
+  const arrivals = arrivalEntries(await f.entries()).map(e => e.details.arrival);
+  if (settled) assert.deepEqual(arrivals.map(a => a.outcome), ["aborted", "aborted"]);
+  else assert.deepEqual(arrivals.map(a => a.memory), ["alpha memory", "beta memory"]);
+
+  const replay = rows.find(r => request(r, "parent") && r.pid === resumed.proc.pid);
+  const saved = entries.find(e => e.message?.toolCallId === "send").message;
+  for (const result of [saved, JSON.parse(replay.transcript).find(m => m.toolCallId === "send")]) {
+    assert.equal(result.isError, !settled);
+    if (settled) {
+      assert.match(result.content[0].text, /Spawn accepted 2 tasks/);
+      assert.equal(result.details.schema, "spine.spawn.accepted/v1");
+    } else {
+      assert.doesNotMatch(JSON.stringify(result.content), /Spawn accepted/);
+      assert.match(result.content[0].text, /\b(no|not|never)\b.*(start|launch|run)/i);
+      assert.notEqual(result.details?.schema, "spine.spawn.accepted/v1");
+    }
+  }
 });
 
 for (const isError of [true, false, undefined]) test(

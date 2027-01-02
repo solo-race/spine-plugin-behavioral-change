@@ -74,7 +74,7 @@ function withoutScope(messages: Messages): Messages {
 
 /** Pi discards all system sections on forced requests. Switch the rules
  * between the section and the current task's request-only receipt copy.
- * Match only an intact descriptor within the anchored call/result group. */
+ * Match one intact descriptor, preserving notes in this or other blocks. */
 function projectReceipt(
   messages: Messages, at: number, call: ScopeAnchor["call"], node: NodeSnapshot, prompt: string, forced: boolean,
 ): void {
@@ -84,13 +84,20 @@ function projectReceipt(
     if (result.role === "system") continue;
     if (result.role !== "toolResult") break;
     if (result.toolCallId !== call.id || result.toolName !== call.name) continue;
-    const [part] = result.content;
-    if (result.isError !== false || result.content.length !== 1 || part?.type !== "text") return;
+    if (result.isError !== false) return;
     const from = spineNodeText(node.id, node.summary, "Opened", forced ? "" : prompt);
-    if (!part.text.endsWith(from)) return;
     const to = spineNodeText(node.id, node.summary, "Opened", forced ? prompt : "");
-    const text = part.text.slice(0, -from.length) + to;
-    messages[i] = { ...result, content: [{ ...part, text }] };
+    let content: typeof result.content | undefined;
+    for (const [index, part] of result.content.entries()) {
+      if (part.type !== "text") continue;
+      if (part.text.includes(to)) return;
+      const offset = part.text.indexOf(from);
+      if (offset < 0) continue;
+      if (content || offset !== part.text.lastIndexOf(from)) return;
+      content = result.content.slice();
+      content[index] = { ...part, text: part.text.replace(from, () => to) };
+    }
+    if (content) messages[i] = { ...result, content };
     return;
   }
 }

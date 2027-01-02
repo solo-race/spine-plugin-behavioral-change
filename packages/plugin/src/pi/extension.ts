@@ -257,6 +257,9 @@ interface ActivePiSession {
   arrivalOrder: string[];
   startedBirths: Set<string>;
   latestContext: PublishedContext;
+  // Pi executes controls sequentially. Keep the exact text we emitted until
+  // the corresponding message_end, independent of subsequent result hooks.
+  pendingReceipt?: { toolCallId: string; toolName: SpineToolName; text: string; failed: boolean };
   scopeAnchor?: ScopeAnchor | undefined;
   promptOptions?: { forceSystemPrompt?: string | undefined };
   branch: LivePiBranch;
@@ -431,6 +434,8 @@ function registerSpineTools(
   for (const tool of loadCanonicalSpineTools(configToml)) {
     const name = tool.name;
     if (!isSpineToolName(name)) throw new Error(`unknown Spine tool ${name}`);
+    const execute = async (toolCallId: string, params: unknown) =>
+      admittedToolResult(slot, toolCallId, name, params as Record<string, unknown>);
     if (name === "spine_spawn") {
       if (!slot.spawnEnabled) continue;
       const schema = tool.parameters as unknown as { properties: Record<string, Record<string, unknown>> };
@@ -443,14 +448,7 @@ function registerSpineTools(
         description: tool.description,
         parameters: Type.Unsafe({ ...tool.parameters, properties: { ...schema.properties, tasks: { ...schema.properties.tasks, minItems: PI_SPAWN_MIN_TASKS, maxItems: PI_SPAWN_MAX_TASKS } } }),
         executionMode: "sequential",
-        async execute(_toolCallId, params) {
-          const input = params as unknown as Record<string, unknown>;
-          const tasks = decodeSpawnTasks(input);
-          return {
-            content: [{ type: "text", text: `Spine Spawn accepted ${tasks.length} tasks. This continuation waits for all results before resuming.` }],
-            details: spawnAcceptedDetails(tasks),
-          };
-        },
+        execute,
         renderCall(args, theme) {
           const record = isRecord(args) ? args : {};
           const tasks = Array.isArray(record.tasks) ? record.tasks : [];
@@ -472,9 +470,7 @@ function registerSpineTools(
       // candidate, so a later call cannot know whether the first failed.
       executionMode: "sequential",
       renderShell: "self",
-      async execute(_toolCallId, params) {
-        return toolResult(admittedToolResult(slot, name, params as unknown as Record<string, unknown>));
-      },
+      execute,
       renderCall() {
         return linesComponent([]);
       },
@@ -663,6 +659,7 @@ function registerLifecycleHandlers(
       if (event.message.role === "user" || event.message.role === "custom") {
         await observePersistedPiSources(session);
       }
+      if (message.role === "toolResult") reconcileReceipt(session, message);
       await session.lifecycle.observeMessage(message as PiAgentMessage);
     });
     if (message !== event.message) return { message };
@@ -818,7 +815,11 @@ function registerLifecycleHandlers(
       // Spawn only reserved slots; its children have not started yet.
       const succeeded = isError === false && (toolName !== "spine_spawn" || !ctx.signal?.aborted);
       const finished = await session.lifecycle.finishToolCall(toolCallId, succeeded, toolName);
-      if (finished && !succeeded && toolName === "spine_spawn") await releaseReservation(slot);
+      if (finished && !succeeded) {
+        const receipt = session.pendingReceipt;
+        if (receipt?.toolCallId === toolCallId && receipt.toolName === toolName) receipt.failed = true;
+        if (toolName === "spine_spawn") await releaseReservation(slot);
+      }
     });
   });
   pi.on("turn_end", async (event, ctx) => {
@@ -828,6 +829,7 @@ function registerLifecycleHandlers(
     await guardHook(pi, slot, ctx, boundary, async () => {
       const session = await requireSession(slot);
       if (session !== slot.current) return;
+      delete session.pendingReceipt;
       const commit = await session.lifecycle.finishTurn({
         message: event.message as PiAgentMessage,
         aborted: ctx.signal?.aborted === true,
@@ -2108,18 +2110,43 @@ function disposeCurrent(slot: MutableSessionSlot): void {
   slot.current = null;
 }
 
-/** The tree the model saw when it made the call being admitted. */
-function admittedToolResult(slot: MutableSessionSlot, name: SpineToolName, input: Record<string, unknown>): string {
-  if (slot.current === null) throw new Error("a Spine tool ran before its session published a context");
+function admittedToolResult(
+  slot: MutableSessionSlot, toolCallId: string, toolName: SpineToolName, input: Record<string, unknown>,
+) {
+  const session = slot.current;
+  if (!session) throw new Error("a Spine tool ran before its session published a context");
+  const tasks = toolName === "spine_spawn" ? decodeSpawnTasks(input) : undefined;
   // AgentSession replaces ALL system messages after context_with_system
   // when an extension forces a prompt. If the mode changes later, projectScope
   // adjusts only the request copy, never the stored receipt.
-  const prompt = slot.current.promptOptions?.forceSystemPrompt === undefined ? "" : slot.current.runtime.nodePrompt();
-  return spineToolResult(slot.current.latestContext.projection, name, input, prompt);
+  const text = tasks
+    ? `Spine Spawn accepted ${tasks.length} tasks. This continuation waits for all results before resuming.`
+    : spineToolResult(session.latestContext.projection, toolName, input,
+        session.promptOptions?.forceSystemPrompt === undefined ? "" : session.runtime.nodePrompt());
+  session.pendingReceipt = { toolCallId, toolName, text, failed: false };
+  return { content: [{ type: "text" as const, text }], details: tasks ? spawnAcceptedDetails(tasks) : { staged: true } };
 }
 
-function toolResult(text: string) {
-  return { content: [{ type: "text" as const, text }], details: { staged: true } };
+/** Native providers may only send the text, not Pi's isError flag. Replace
+ * our own success text on rollback, leaving extension diagnostics intact. */
+function reconcileReceipt(
+  session: ActivePiSession, message: Extract<ContextEvent["messages"][number], { role: "toolResult" }>,
+): void {
+  const receipt = session.pendingReceipt;
+  if (!receipt || receipt.toolCallId !== message.toolCallId || receipt.toolName !== message.toolName) return;
+  delete session.pendingReceipt;
+  if (!receipt.failed) return;
+  const spawn = receipt.toolName === "spine_spawn";
+  const failure = spawn
+    ? "Spine Spawn failed. No children were started."
+    : `${receipt.toolName} failed. The current node is still ${session.latestContext.projection.cursor.join(".")}.`;
+  message.isError = true;
+  message.content = message.content.map(part => part.type === "text" && part.text.includes(receipt.text)
+    ? { ...part, text: part.text.replaceAll(receipt.text, failure) }
+    : part);
+  if (spawn && isRecord(message.details) && message.details.schema === "spine.spawn.accepted/v1") {
+    delete message.details;
+  }
 }
 
 function resolveActiveExtensionPath(pi: ExtensionAPI): string | undefined {

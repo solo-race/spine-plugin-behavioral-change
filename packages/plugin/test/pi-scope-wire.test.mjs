@@ -197,11 +197,18 @@ for (const model of [flash, reasoning]) {
 
 for (const modes of [[false, true, false], [true, false, true]]) {
   const order = modes.map(forced => forced ? "forced" : "normal").join(" → ");
-  test(`Pi AgentSession: an open task keeps its rules across ${order} requests`, async t => {
+  for (const note of ["", "inline", "block"]) test(
+    `Pi AgentSession: an open task keeps its rules across ${order} requests (${note || "plain"})`, async t => {
     let turn = 0;
     const { run, sessionManager } = await fixture(t, reasoning, {}, undefined, pi => {
       pi.on("before_agent_start", event => {
         if (modes[turn++]) return { systemPrompt: event.systemPrompt + "\nforced for this turn" };
+      });
+      if (note) pi.on("tool_result", ({ toolCallId, content }) => {
+        if (toolCallId !== "open") return;
+        return { content: note === "inline"
+          ? [{ ...content[0], text: content[0].text + "\nfixture-note" }]
+          : [...content, { type: "text", text: "fixture-note" }] };
       });
     });
     const done = fauxAssistantMessage("pause");
@@ -222,6 +229,7 @@ for (const modes of [[false, true, false], [true, false, true]]) {
         const wire = JSON.stringify(input);
         const instructions = input.filter(m => m.role === "developer").map(m => m.content).join("\n");
         assert.match(wire, /PARENT_scope/);
+        if (note) assert.equal(wire.match(/fixture-note/g)?.length, 1);
         assert.equal(instructions.includes("forced for this turn"), modes[i]);
         assert.equal(instructions.match(/<spine_instruction>/g)?.length, 1);
         assert.equal(instructions.includes("<spine_scope "), !modes[i]);
@@ -230,6 +238,28 @@ for (const modes of [[false, true, false], [true, false, true]]) {
     }
   });
 }
+
+test("Pi forced scope: skip missing and ambiguous receipt descriptors", async t => {
+  const receipt = messages => messages.find(m => m.role === "toolResult" && m.toolCallId === "open");
+  let replacement;
+  const { run } = await fixture(t, reasoning, {}, undefined, pi => {
+    pi.on("before_agent_start", e => replacement ? { systemPrompt: e.systemPrompt } : undefined);
+    pi.on("context_with_system", ({ messages }) => {
+      if (replacement) receipt(messages).content = structuredClone(replacement);
+    });
+  });
+  const done = fauxAssistantMessage("pause");
+  const [, first] = await run([assistant(call("open", "spine_open", { goal: parent })), done]);
+  const [part] = receipt(first.messages).content;
+  for (replacement of [
+    [{ ...part, text: "redacted" }],
+    [{ ...part, text: part.text + "\n" + part.text }],
+    [part, { ...part }],
+  ]) {
+    const [request] = await run([done]);
+    assert.deepEqual(receipt(request.messages).content, replacement);
+  }
+});
 
 test("Pi forced scope: supplement only the current Next receipt, never restore an edited goal", async t => {
   let forced = false, redact = false;
@@ -412,3 +442,60 @@ test("child prefix: inherited cursor, local work and return survive both native 
     }
   }
 });
+
+for (const model of [flash, reasoning]) {
+  for (const [outcome, override] of [
+    ["success", undefined],
+    ["error flag only", { isError: true }],
+    ["custom error", { isError: true, content: [{ type: "text", text: "move denied by fixture" }] }],
+  ]) test(`Pi AgentSession: Next receipt on ${model.id} agrees with the commit across replay (${outcome})`, async t => {
+    const first = await fixture(t, model, {}, undefined, pi => {
+      pi.on("tool_result", e => e.toolCallId === "move" ? override : undefined);
+    });
+    const next = id => assistant(call(id, "spine_next", { goal: "B", memory: "A-unique" }));
+    const done = fauxAssistantMessage("pause");
+    const live = await first.run([
+      assistant(call("open", "spine_open", { goal: "A" })), assistant(probe("evidence")), next("move"), done,
+    ]);
+    const history = first.snapshot();
+    const committed = entries => entries.flatMap(e => e.data?.record?.type === "sampling_commit"
+      ? e.data.record.record.executions.map(x => x.origin.execution_ref) : []);
+    const failed = override !== undefined;
+    assert.deepEqual(committed(history), failed ? ["open"] : ["open", "move"]);
+    const receipt = history.find(e => e.message?.toolCallId === "move").message;
+    assert.equal(receipt.isError, failed);
+    const text = receipt.content.map(part => part.text).join("\n");
+    const restored = await fixture(t, model, {}, history);
+    const resumed = await restored.run([
+      ...(failed ? [next("retry")] : []),
+      assistant(probe("work-B")), assistant(call("close", "spine_close", { memory: "B-unique" })),
+      assistant(probe("root")), done,
+    ]);
+    assert.deepEqual(committed(restored.snapshot()), ["open", failed ? "retry" : "move", "close"]);
+    // Neither native format sends Pi's isError flag alongside the text.
+    for (const request of [live.at(-1), resumed[0]]) {
+      const body = await serialize(model, request);
+      const items = body.input ?? body.messages;
+      checkPairs(items);
+      const result = items.find(m => m.tool_call_id === "move" ||
+        (m.type === "function_call_output" && m.call_id === "move"));
+      assert.equal(result?.output ?? result?.content, text);
+    }
+    if (!failed) {
+      assert.match(text, /memory is recorded.*next node is open/);
+    } else if (override.content) {
+      assert.equal(text, "move denied by fixture");
+    } else {
+      assert.doesNotMatch(text, /memory is recorded|next node is open|<spine_node /);
+      assert.match(text, /fail|not (?:applied|committed)/i);
+      assert.match(text, /\b1\.1\b/);
+    }
+    const final = await serialize(model, resumed.at(-1));
+    const memories = (final.input ?? final.messages).flatMap(m => Array.isArray(m.content)
+      ? m.content.map(part => part.text) : [m.content]).filter(s => s?.startsWith("<spine_memory "));
+    assert.deepEqual(memories, [
+      '<spine_memory node_id="1.1">\nA-unique\n</spine_memory>',
+      '<spine_memory node_id="1.2">\nB-unique\n</spine_memory>',
+    ]);
+  });
+}
